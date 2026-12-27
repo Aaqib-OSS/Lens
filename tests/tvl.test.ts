@@ -1,7 +1,8 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FastifyInstance } from 'fastify'
 import { buildApp } from '../src/app'
 import { pgPool } from '../src/db'
+import * as redisCache from '../src/redis'
 
 describe('GET /tvl (Issue #284)', () => {
   let app: FastifyInstance
@@ -13,6 +14,12 @@ describe('GET /tvl (Issue #284)', () => {
 
   afterAll(async () => {
     await app.close()
+  })
+
+  // A local Redis must not hand the answer of one test to the next.
+  beforeEach(() => {
+    vi.spyOn(redisCache, 'getCachedTvl').mockResolvedValue(null)
+    vi.spyOn(redisCache, 'getCachedTvlHistory').mockResolvedValue(null)
   })
 
   it('rejects invalid network parameter', async () => {
@@ -152,6 +159,27 @@ describe('GET /tvl (Issue #284)', () => {
     expect(body.pricedPoolsCount).toBe(0)
 
     vi.restoreAllMocks()
+  })
+
+  it('rejects invalid history and window values with 400 without querying the database', async () => {
+    const querySpy = vi.spyOn(pgPool, 'query')
+    const badUrls = [
+      '/tvl?network=testnet&history=true&window=abc',
+      '/tvl?network=testnet&history=true&window=0',
+      '/tvl?network=testnet&history=true&window=-5',
+      '/tvl?network=testnet&history=true&window=8761',
+      '/tvl?network=testnet&history=yes',
+    ]
+    try {
+      for (const url of badUrls) {
+        const res = await app.inject({ method: 'GET', url })
+        expect(res.statusCode, url).toBe(400)
+        expect(res.json().error, url).toBeDefined()
+      }
+      expect(querySpy).not.toHaveBeenCalled()
+    } finally {
+      querySpy.mockRestore()
+    }
   })
 
   it('supports historical series with ?history=true', async () => {

@@ -1,9 +1,11 @@
 import { Queue, Worker } from 'bullmq'
-import { pgPool } from '../db'
+import { DEFAULT_JOB_OPTIONS } from './jobOptions'
+import { longRunningDb } from '../db'
 import { activeNetwork, type NetworkName } from '../config'
 import { getEnabledNetworks } from '../network/enabledNetworks'
 import { createLogger } from '../logger'
 import { scheduleRetentionJob } from './scheduleRetentionJob'
+import { getEnvironment } from '../environment'
 
 const log = createLogger('job:audit-retention')
 
@@ -123,25 +125,25 @@ export function resolveIntEnv(
  *   two — so the longer window costs little storage.
  */
 export const VENUE_DISPERSION_RETENTION_DAYS = resolveRetentionDays(
-  process.env.VENUE_DISPERSION_RETENTION_DAYS,
+  getEnvironment().VENUE_DISPERSION_RETENTION_DAYS,
   30,
   MIN_RETENTION_DAYS.venue_dispersions,
   'VENUE_DISPERSION_RETENTION_DAYS'
 )
 export const QUARANTINED_PRICE_POINT_RETENTION_DAYS = resolveRetentionDays(
-  process.env.QUARANTINED_PRICE_POINT_RETENTION_DAYS,
+  getEnvironment().QUARANTINED_PRICE_POINT_RETENTION_DAYS,
   30,
   MIN_RETENTION_DAYS.quarantined_price_points,
   'QUARANTINED_PRICE_POINT_RETENTION_DAYS'
 )
 export const ORACLE_PUBLICATION_RETENTION_DAYS = resolveRetentionDays(
-  process.env.ORACLE_PUBLICATION_RETENTION_DAYS,
+  getEnvironment().ORACLE_PUBLICATION_RETENTION_DAYS,
   90,
   MIN_RETENTION_DAYS.oracle_publications,
   'ORACLE_PUBLICATION_RETENTION_DAYS'
 )
 /** Maximum rows removed by one database statement during a retention run. */
-export const AUDIT_PRUNE_BATCH_SIZE = resolveIntEnv(process.env.AUDIT_PRUNE_BATCH_SIZE, 1_000, 1, 'AUDIT_PRUNE_BATCH_SIZE')
+export const AUDIT_PRUNE_BATCH_SIZE = resolveIntEnv(getEnvironment().AUDIT_PRUNE_BATCH_SIZE, 1_000, 1, 'AUDIT_PRUNE_BATCH_SIZE')
 /**
  * Maximum batches one run may execute per table and network. A run that
  * hits the cap stops and leaves the rest for the next scheduled run, so a
@@ -149,13 +151,13 @@ export const AUDIT_PRUNE_BATCH_SIZE = resolveIntEnv(process.env.AUDIT_PRUNE_BATC
  * database in one sitting. At the default batch size this is 100,000 rows
  * per table per network per run.
  */
-export const AUDIT_PRUNE_MAX_BATCHES = resolveIntEnv(process.env.AUDIT_PRUNE_MAX_BATCHES, 100, 1, 'AUDIT_PRUNE_MAX_BATCHES')
+export const AUDIT_PRUNE_MAX_BATCHES = resolveIntEnv(getEnvironment().AUDIT_PRUNE_MAX_BATCHES, 100, 1, 'AUDIT_PRUNE_MAX_BATCHES')
 /**
  * Pause between two delete batches of one run. A real delay, not just an
  * event-loop yield: while a backlog drains, the database still has to serve
  * ingest and API reads between batches.
  */
-export const AUDIT_PRUNE_BATCH_PAUSE_MS = resolveIntEnv(process.env.AUDIT_PRUNE_BATCH_PAUSE_MS, 250, 0, 'AUDIT_PRUNE_BATCH_PAUSE_MS')
+export const AUDIT_PRUNE_BATCH_PAUSE_MS = resolveIntEnv(getEnvironment().AUDIT_PRUNE_BATCH_PAUSE_MS, 250, 0, 'AUDIT_PRUNE_BATCH_PAUSE_MS')
 
 interface AuditTableConfig {
   table: AuditTable
@@ -215,13 +217,18 @@ function defaultSleep(ms: number): Promise<void> {
 }
 
 function redisConnection() {
-  const url = process.env.REDIS_URL
+  const url = getEnvironment().REDIS_URL
   if (url) return { url }
   return { host: 'localhost', port: 6379 }
 }
 
 export function createAuditRetentionQueue() {
-  return new Queue(QUEUE_NAME, { connection: redisConnection() })
+  // DEFAULT_JOB_OPTIONS: one pinned attempt, and finished jobs
+  // trimmed to a bounded recent count (#695). See ./jobOptions.ts.
+  return new Queue(QUEUE_NAME, {
+    connection: redisConnection(),
+    defaultJobOptions: DEFAULT_JOB_OPTIONS,
+  })
 }
 
 /**
@@ -265,7 +272,7 @@ export async function pruneAuditTable(
 
   // The pairs that actually have expired rows, so pairs with nothing to
   // prune cost no delete at all. Ordered for deterministic progress logs.
-  const pairResult = await pgPool.query(
+  const pairResult = await longRunningDb.query(
     `SELECT DISTINCT pair_key
      FROM ${config.table}
      WHERE network = $1 AND ${config.timeColumn} < NOW() - ($2 || ' days')::interval
@@ -289,7 +296,7 @@ export async function pruneAuditTable(
       if (batchNumber > 0 && batchPauseMs > 0) {
         await sleep(batchPauseMs)
       }
-      const result = await pgPool.query(
+      const result = await longRunningDb.query(
         `WITH batch AS (
            SELECT ctid
            FROM ${config.table}

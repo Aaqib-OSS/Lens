@@ -24,14 +24,15 @@ import { price_rejected_total } from '../../metrics'
 import { getRpcServer } from '../../network/clients'
 import { upsertPricePoints } from '../../db'
 import { markIngestSuccess } from '../../metrics'
-import { dispatchPriceUpdate } from '../../webhookDispatcher'
 import { publishPriceUpdate } from '../../events'
 import { createLogger } from '../../logger'
 import { fetchWithTimeout } from '../../fetch'
 import { fetchOk, fetchFailed, type FetchResult } from '../fetchResult'
 import { recordSourceFailure, clearSourceFailure } from '../sourceFailures'
+import { recordVenueReadSuccess, recordVenueWrite, recordVenueFailure } from '../../venueHeartbeat'
 import type { WatchedPair } from '../../types'
 import type { VenueAdapter, VenuePricePoint } from './types'
+import { soroswapVenueDescription } from './descriptions'
 import {
   getLastPrice,
   resetLastPrice,
@@ -108,18 +109,20 @@ export async function fetchSoroswapTokenList(
 /**
  * Ask the Soroswap factory for the pair contract of a token pair.
  *
- * The factory exposes `get_pair(token_a, token_b) -> Address`; it has no
- * `get_pools`, and calling one fails simulation with `Error(WasmVm,
- * MissingValue)` (#226: found when recording the mainnet fixture). A pair
- * that does not exist also fails simulation. Either way this returns an
- * empty array, so callers keep their string[] contract.
+ * The factory exposes `get_pair(token_a, token_b) -> Result<Address,
+ * FactoryError>` (contracts/factory/src/lib.rs in soroswap/core, commit
+ * bb90a655); it has no `get_pools`. A pair that has not been created comes
+ * back as a contract error (FactoryError::PairDoesNotExist = 205). That is a
+ * real, reportable "no pair here" answer — zero pools, no recorded failure —
+ * not an outage. An RPC/transport failure, or any other simulation error,
+ * is a real failure.
  */
 export async function fetchPoolsFromFactory(
   factoryAddress: string,
   tokenA: string,
   tokenB: string,
   network: NetworkName = activeNetwork
-): Promise<string[]> {
+): Promise<FetchResult<string[]>> {
   try {
     const rpc = getRpcServer(network)
     const factory = new Contract(factoryAddress)
@@ -144,18 +147,33 @@ export async function fetchPoolsFromFactory(
     const sim = await rpc.simulateTransaction(tx)
 
     if (SorobanRpc.Api.isSimulationError(sim)) {
-      log.debug({ tokenA, tokenB, error: sim.error }, 'get_pair simulation error')
-      return []
+      // Soroswap's `get_pair` returns `Result<Address, FactoryError>`: a
+      // missing pair surfaces as Error(Contract, #205). That is the contract answering "no pair for
+      // this token pair" — zero pools, no recorded failure.
+      if (isPairMissingSimulationError(sim.error)) {
+        log.debug({ tokenA, tokenB, error: sim.error }, 'get_pair: pair does not exist')
+        return fetchOk([])
+      }
+      log.warn({ tokenA, tokenB, error: sim.error }, 'get_pair simulation failed')
+      return fetchFailed(new Error(`get_pair simulation failed: ${sim.error}`))
     }
 
-    if (!sim.result?.retval) return []
+    if (!sim.result?.retval) return fetchOk([])
 
     const pair = scValToNative(sim.result.retval) as unknown
-    return typeof pair === 'string' && pair.length > 0 ? [pair] : []
+    return typeof pair === 'string' && pair.length > 0 ? fetchOk([pair]) : fetchOk([])
   } catch (err) {
-    log.debug({ err }, 'fetchPoolsFromFactory error')
-    return []
+    log.error({ err, tokenA, tokenB }, 'fetchPoolsFromFactory error')
+    return fetchFailed(err)
   }
+}
+
+/**
+ * FactoryError::PairDoesNotExist (205) is the factory answering "no such pair".
+ * Any other contract error, such as NotInitialized (201), is a real failure.
+ */
+function isPairMissingSimulationError(error: unknown): boolean {
+  return typeof error === 'string' && /Error\(Contract,\s*#205\)/.test(error)
 }
 
 // ── Reserve reading ───────────────────────────────────────────────────────────
@@ -199,6 +217,76 @@ export async function fetchPoolReserves(
     return [BigInt(reserves[0]), BigInt(reserves[1])]
   } catch (err) {
     log.debug({ pool: poolAddress, err }, 'fetchPoolReserves error')
+    return null
+  }
+}
+
+// ── Token 0 reading & caching ────────────────────────────────────────────────
+
+const poolToken0Cache = new Map<string, string>()
+
+export function _resetPoolToken0Cache(): void {
+  poolToken0Cache.clear()
+}
+
+export function getCachedPoolToken0(poolAddress: string): string | undefined {
+  return poolToken0Cache.get(poolAddress)
+}
+
+export function setCachedPoolToken0(poolAddress: string, token0Address: string): void {
+  poolToken0Cache.set(poolAddress, token0Address)
+}
+
+/**
+ * Read a Soroswap pool's token_0 contract address via Soroban RPC simulation, with caching.
+ * A pool's token_0 address is immutable on-chain.
+ */
+export async function fetchPoolToken0(
+  poolAddress: string,
+  network: NetworkName = activeNetwork
+): Promise<string | null> {
+  const cached = getCachedPoolToken0(poolAddress)
+  if (cached !== undefined) return cached
+
+  try {
+    if (typeof getRpcServer !== 'function') return null
+    const rpc = getRpcServer(network)
+    if (!rpc) return null
+    const pool = new Contract(poolAddress)
+    const account = new Account(FEE_PAYER_KEYPAIR.publicKey(), '0')
+    const networkPassphrase =
+      getNetworkConfig(network).network.passphrase ?? Networks.PUBLIC
+
+    const tx = new TransactionBuilder(account, {
+      fee: BASE_FEE,
+      networkPassphrase,
+    })
+      .addOperation(pool.call('token_0'))
+      .setTimeout(30)
+      .build()
+
+    const sim = await rpc.simulateTransaction(tx)
+
+    if (SorobanRpc.Api.isSimulationError(sim)) {
+      log.debug(
+        { pool: poolAddress, error: sim.error },
+        'token_0 simulation error'
+      )
+      return null
+    }
+
+    if (!sim.result?.retval) return null
+
+    const token0Val = scValToNative(sim.result.retval)
+    if (typeof token0Val !== 'string') return null
+
+    setCachedPoolToken0(poolAddress, token0Val)
+    return token0Val
+  } catch (err) {
+    log.debug(
+      { pool: poolAddress, err },
+      'fetchPoolToken0 error'
+    )
     return null
   }
 }
@@ -282,9 +370,9 @@ export async function fetchTokenDecimals(
  * Pure function: calculate spot price from constant-product reserves scaled by token decimals.
  * Returns 0 if either reserve is zero (empty pool guard).
  *
- * price = (reserveA / 10^decimalsA) / (reserveB / 10^decimalsB)
- *       = (reserveA / reserveB) * 10^(decimalsB - decimalsA)
- * (price of assetB denominated in assetA)
+ * Follows the standard Lens convention: units of assetB per 1 unit of assetA.
+ * price = (reserveB / 10^decimalsB) / (reserveA / 10^decimalsA)
+ *       = (reserveB / reserveA) * 10^(decimalsA - decimalsB)
  */
 export function calcSpotPrice(
   reserveA: bigint,
@@ -292,12 +380,23 @@ export function calcSpotPrice(
   decimalsA: number = 7,
   decimalsB: number = 7
 ): number {
-  if (reserveA === 0n || reserveB === 0n) return 0
-  if (decimalsA === decimalsB) {
-    return Number(reserveA) / Number(reserveB)
+  if (reserveA <= 0n || reserveB <= 0n) return 0
+
+  let num = reserveB
+  let den = reserveA
+
+  if (decimalsA > decimalsB) {
+    num = num * (10n ** BigInt(decimalsA - decimalsB))
+  } else if (decimalsB > decimalsA) {
+    den = den * (10n ** BigInt(decimalsB - decimalsA))
   }
-  const scale = Math.pow(10, decimalsB - decimalsA)
-  return (Number(reserveA) / Number(reserveB)) * scale
+
+  // Exact division scaled by 10^18 to prevent precision loss before the ratio is taken
+  const scaled = (num * 10n ** 18n) / den
+  if (scaled > 0n) {
+    return Number(scaled) / 1e18
+  }
+  return Number(num) / Number(den)
 }
 
 /**
@@ -314,8 +413,8 @@ export function isPricePlausible(
 // ── Per-pool ingestion ────────────────────────────────────────────────────────
 
 /**
- * Fetch reserves for a single pool, compute spot price, and store a price point.
- * Skips silently on empty pool or RPC failure — does not throw.
+ * Fetch reserves for a single pool, map them by token identity, compute spot price, and store a price point.
+ * Skips silently on empty pool, unmatchable tokens, or RPC failure — does not throw.
  */
 export async function ingestPool(
   poolEntry: PoolEntry,
@@ -323,7 +422,8 @@ export async function ingestPool(
   _fetchReserves: (poolAddress: string, network?: NetworkName) => Promise<[bigint, bigint] | null> = fetchPoolReserves,
   network: NetworkName = activeNetwork,
   _fetchDecimals: (tokenAddress: string, network?: NetworkName) => Promise<number | null> = fetchTokenDecimals,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  _fetchToken0: (poolAddress: string, network?: NetworkName) => Promise<string | null> = fetchPoolToken0
 ): Promise<void> {
   try {
     // Cycle-deadline checkpoint (#351): an abandoned cycle does not start
@@ -331,18 +431,65 @@ export async function ingestPool(
     if (signal?.aborted) return
 
     const reserves = await _fetchReserves(poolEntry.poolAddress, network)
-    if (!reserves) return
+    if (!reserves) {
+      if (!signal?.aborted) recordVenueFailure(SOROSWAP_SOURCE, network)
+      return
+    }
 
-    const [reserveA, reserveB] = reserves
+    const [reserve0, reserve1] = reserves
+
+    let token0Address = getCachedPoolToken0(poolEntry.poolAddress)
+    if (!token0Address) {
+      const fetched = await _fetchToken0(poolEntry.poolAddress, network)
+      if (fetched) {
+        setCachedPoolToken0(poolEntry.poolAddress, fetched)
+        token0Address = fetched
+      }
+    }
+    if (!token0Address) {
+      log.debug({ pool: poolEntry.poolAddress }, 'could not determine token_0; skipping')
+      if (!signal?.aborted) recordVenueFailure(SOROSWAP_SOURCE, network)
+      return
+    }
+    // The pool was read. Whether it is empty, implausible or unchanged is
+    // decided below and writes no row; the venue is alive either way (#219).
+    recordVenueReadSuccess(SOROSWAP_SOURCE, network)
+
+    let reserveA: bigint
+    let reserveB: bigint
+    let tokenAAddress: string
+    let tokenBAddress: string
+    let tokenADecimalsHint: number
+    let tokenBDecimalsHint: number
+
+    if (token0Address === poolEntry.tokenA.address) {
+      reserveA = reserve0
+      reserveB = reserve1
+      tokenAAddress = poolEntry.tokenA.address
+      tokenBAddress = poolEntry.tokenB.address
+      tokenADecimalsHint = poolEntry.tokenA.decimals ?? 7
+      tokenBDecimalsHint = poolEntry.tokenB.decimals ?? 7
+    } else if (token0Address === poolEntry.tokenB.address) {
+      reserveA = reserve1
+      reserveB = reserve0
+      tokenAAddress = poolEntry.tokenA.address
+      tokenBAddress = poolEntry.tokenB.address
+      tokenADecimalsHint = poolEntry.tokenA.decimals ?? 7
+      tokenBDecimalsHint = poolEntry.tokenB.decimals ?? 7
+    } else {
+      log.debug(
+        { pool: poolEntry.poolAddress, token0: token0Address, pair: pair.pairKey },
+        'pool token_0 does not match pair tokens; skipping'
+      )
+      return
+    }
 
     const decimalsA =
-      (await _fetchDecimals(poolEntry.tokenA.address, network)) ??
-      poolEntry.tokenA.decimals ??
-      7
+      (await _fetchDecimals(tokenAAddress, network)) ??
+      tokenADecimalsHint
     const decimalsB =
-      (await _fetchDecimals(poolEntry.tokenB.address, network)) ??
-      poolEntry.tokenB.decimals ??
-      7
+      (await _fetchDecimals(tokenBAddress, network)) ??
+      tokenBDecimalsHint
 
     const spotPrice = calcSpotPrice(reserveA, reserveB, decimalsA, decimalsB)
 
@@ -373,7 +520,7 @@ export async function ingestPool(
     if (signal?.aborted) return
 
     const now = new Date()
-    const res = await upsertPricePoints(
+    const { inserted } = await upsertPricePoints(
       [
         {
           assetA: pair.assetA.code,
@@ -394,35 +541,33 @@ export async function ingestPool(
           // makes a replayed batch (or an overlapping second instance reading
           // the same state) collide on the unique index instead of inserting
           // a duplicate. Must never be Date.now()/random.
-          eventId: `soroswap-${poolEntry.poolAddress}-${reserveA}-${reserveB}`,
+          eventId: `soroswap-${poolEntry.poolAddress}-${reserve0}-${reserve1}`,
         },
       ],
-      network
-    )
+        network
+      )
+
+    // The RPC poll succeeded even when the reserves were unchanged. Announce
+    // a price update only when a new observation was actually stored.
     markIngestSuccess('Soroswap', network)
-    const acceptedPoints: any[] = (res && typeof res === 'object' && 'acceptedPoints' in res)
-      ? (res as any).acceptedPoints
-      : [spotPrice]
+    if (inserted.length === 0) return
+    recordVenueWrite(SOROSWAP_SOURCE, network)
 
-    if (acceptedPoints.length > 0) {
-      const trackerKey = pair.pairKey
-      const { previousPrice } = setLastPrice('Soroswap', network, trackerKey, spotPrice)
+    const trackerKey = pair.pairKey
+    setLastPrice('Soroswap', network, trackerKey, spotPrice)
 
-      publishPriceUpdate({
-        pair: pair.pairKey,
-        price: spotPrice,
-        ts: new Date().toISOString(),
-        network,
-      })
+    publishPriceUpdate({
+      pair: pair.pairKey,
+      price: spotPrice,
+      ts: (
+        inserted[inserted.length - 1].sourceTime ??
+        inserted[inserted.length - 1].observedAt ??
+        inserted[inserted.length - 1].timestamp ??
+        new Date()
+      ).toISOString(),
+      network,
+    })
 
-      dispatchPriceUpdate({
-        assetA: pair.assetA.code,
-        assetB: pair.assetB.code,
-        previousPrice,
-        currentPrice: spotPrice,
-        network,
-      }).catch((err) => log.error({ pool: poolEntry.poolAddress, err }, 'webhook dispatch error'))
-    }
 
     log.info(
       { pair: pair.pairKey, pool: poolEntry.poolAddress, price: spotPrice },
@@ -430,6 +575,7 @@ export async function ingestPool(
     )
   } catch (err) {
     log.error({ pool: poolEntry.poolAddress, err }, 'ingestPool error')
+    if (!signal?.aborted) recordVenueFailure(SOROSWAP_SOURCE, network)
   }
 }
 
@@ -448,7 +594,7 @@ export async function ingestPair(
     tokenA: string,
     tokenB: string,
     network?: NetworkName
-  ) => Promise<string[]> = fetchPoolsFromFactory,
+  ) => Promise<FetchResult<string[]>> = fetchPoolsFromFactory,
   network: NetworkName = activeNetwork,
   signal?: AbortSignal
 ): Promise<void> {
@@ -461,18 +607,31 @@ export async function ingestPair(
 
   if (!tokenA || !tokenB) {
     log.debug({ pair: pair.pairKey }, 'no Soroswap token found; skipping')
+    // The token list was read and does not hold this pair: an answer, not a failure (#219).
+    recordVenueReadSuccess(SOROSWAP_SOURCE, network)
     return
   }
 
-  const poolAddresses = await _fetchPools(
+  const fetched = await _fetchPools(
     factoryAddress,
     tokenA.address,
     tokenB.address,
     network
   )
 
+  if (!fetched.ok) {
+    log.warn({ pair: pair.pairKey, err: fetched.error }, 'fetchPoolsFromFactory failed')
+    recordSourceFailure(SOROSWAP_SOURCE, network, pair.pairKey, fetched.error)
+    if (!signal?.aborted) recordVenueFailure(SOROSWAP_SOURCE, network)
+    return
+  }
+  clearSourceFailure(SOROSWAP_SOURCE, network, pair.pairKey)
+
+  const poolAddresses = fetched.data
+
   if (!poolAddresses.length) {
     log.debug({ pair: pair.pairKey }, 'no pools found; skipping')
+    recordVenueReadSuccess(SOROSWAP_SOURCE, network)
     return
   }
 
@@ -499,18 +658,16 @@ export async function ingestPair(
 }
 
 export const soroswapAdapter: VenueAdapter<PoolEntry, [bigint, bigint]> = {
-  name: 'Soroswap',
-  kind: 'amm',
-  source: 'soroswap_amm',
+  name: soroswapVenueDescription.name,
+  kind: soroswapVenueDescription.kind,
+  source: soroswapVenueDescription.source,
   onChain: true,
   sourceTimeCapability: { status: 'unavailable' },
   classification: 'primary',
   type: 'AMM DEX',
   description: 'Soroswap constant-product automated market maker on Soroban',
 
-  isEnabled(network: NetworkName): boolean {
-    return getNetworkConfig(network).soroswap?.enabled ?? false
-  },
+  isEnabled: soroswapVenueDescription.isEnabled,
 
   getPollIntervalMs(network: NetworkName): number {
     return getNetworkConfig(network).soroswap.pollIntervalMs
@@ -525,26 +682,51 @@ export const soroswapAdapter: VenueAdapter<PoolEntry, [bigint, bigint]> = {
     const tokenB = tokens.find((t) => t.symbol.toUpperCase() === pair.assetB.code.toUpperCase())
     if (!tokenA || !tokenB) return []
 
-    const poolAddresses = await fetchPoolsFromFactory(
+    const poolFetched = await fetchPoolsFromFactory(
       netConfig.soroswap.factoryAddress,
       tokenA.address,
       tokenB.address,
       network
     )
-    return poolAddresses.map((addr) => ({ poolAddress: addr, tokenA, tokenB }))
+    if (!poolFetched.ok) throw poolFetched.error
+    return poolFetched.data.map((addr) => ({ poolAddress: addr, tokenA, tokenB }))
   },
 
   async read(target: PoolEntry, _pair: WatchedPair, network: NetworkName): Promise<[bigint, bigint] | null> {
+    await fetchPoolToken0(target.poolAddress, network)
     return fetchPoolReserves(target.poolAddress, network)
   },
 
   derive(raw: [bigint, bigint], target: PoolEntry, pair: WatchedPair, _network: NetworkName): VenuePricePoint[] {
-    const [reserveA, reserveB] = raw
+    const [reserve0, reserve1] = raw
+    // Without token_0 the order of the reserves is unknown, and a guess can invert the price (#632).
+    const token0Address = getCachedPoolToken0(target.poolAddress)
+    if (!token0Address) return []
+
+    let reserveA: bigint
+    let reserveB: bigint
+    let decimalsA: number
+    let decimalsB: number
+
+    if (token0Address === target.tokenA.address) {
+      reserveA = reserve0
+      reserveB = reserve1
+      decimalsA = target.tokenA.decimals ?? 7
+      decimalsB = target.tokenB.decimals ?? 7
+    } else if (token0Address === target.tokenB.address) {
+      reserveA = reserve1
+      reserveB = reserve0
+      decimalsA = target.tokenA.decimals ?? 7
+      decimalsB = target.tokenB.decimals ?? 7
+    } else {
+      return []
+    }
+
     const spotPrice = calcSpotPrice(
       reserveA,
       reserveB,
-      target.tokenA.decimals ?? 7,
-      target.tokenB.decimals ?? 7
+      decimalsA,
+      decimalsB
     )
     if (spotPrice === 0) return []
 
@@ -579,7 +761,7 @@ export const soroswapAdapter: VenueAdapter<PoolEntry, [bigint, bigint]> = {
         timestamp: now,
         // Same content-derived key as ingestPool above (#237): reserves, not
         // the clock, so the adapter path and the legacy path agree on identity.
-        eventId: `soroswap-${target.poolAddress}-${reserveA}-${reserveB}`,
+        eventId: `soroswap-${target.poolAddress}-${reserve0}-${reserve1}`,
       },
     ]
   },
@@ -598,11 +780,15 @@ export const soroswapAdapter: VenueAdapter<PoolEntry, [bigint, bigint]> = {
       // #329: without the token list no Soroswap pool can be priced, so the
       // venue has failed for this pair — not answered with nothing.
       recordSourceFailure(SOROSWAP_SOURCE, network, pair.pairKey, fetched.error)
+      if (!signal?.aborted) recordVenueFailure(SOROSWAP_SOURCE, network)
       return
     }
     clearSourceFailure(SOROSWAP_SOURCE, network, pair.pairKey)
     const tokens = fetched.data
-    if (tokens.length === 0) return
+    if (tokens.length === 0) {
+      recordVenueReadSuccess(SOROSWAP_SOURCE, network)
+      return
+    }
     await ingestPair(pair, tokens, netConfig.soroswap.factoryAddress, fetchPoolsFromFactory, network, signal)
   },
 

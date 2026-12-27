@@ -10,10 +10,12 @@
  * Issue: #216
  */
 
+import { createHash } from 'node:crypto'
 import { config, activeNetwork, type NetworkName } from '../../config'
 import { createLogger } from '../../logger'
 import type { WatchedPair } from '../../types'
 import type { VenueAdapter, VenuePricePoint } from './types'
+import { gateioVenueDescription } from './descriptions'
 import type { CexAdapter, CexTicker, CexOrderBook } from '../cex'
 import { registerCexAdapter } from '../cex'
 import {
@@ -23,11 +25,13 @@ import {
   startVenueAdapter,
 } from './runner'
 import { fetchWithTimeout } from '../../fetch'
+import { recordVenueReadSuccess, recordVenueFailure } from '../../venueHeartbeat'
+import { getEnvironment } from '../../environment'
 
 const log = createLogger('ingester:gateio')
 
-export const GATEIO_VENUE_NAME = 'Gate.io'
-export const GATEIO_SOURCE_NAME = 'Gate.io'
+export const GATEIO_VENUE_NAME = gateioVenueDescription.name
+export const GATEIO_SOURCE_NAME = gateioVenueDescription.source
 export const GATEIO_DEFAULT_API_URL = 'https://api.gateio.ws'
 
 export function _resetLastPrice(): void {
@@ -49,8 +53,8 @@ export interface GateioCredentials {
  * without throwing, disabling the adapter cleanly.
  */
 export function getGateioCredentials(): GateioCredentials | null {
-  const apiKey = process.env.GATEIO_API_KEY
-  const apiSecret = process.env.GATEIO_API_SECRET
+  const apiKey = getEnvironment().GATEIO_API_KEY
+  const apiSecret = getEnvironment().GATEIO_API_SECRET
   if (!apiKey || !apiKey.trim()) {
     log.warn('GATEIO_API_KEY is not configured; skipping Gate.io adapter initialization')
     return null
@@ -62,8 +66,7 @@ export function getGateioCredentials(): GateioCredentials | null {
 }
 
 export function hasGateioCredentials(): boolean {
-  const key = process.env.GATEIO_API_KEY
-  return Boolean(key && key.trim())
+  return gateioVenueDescription.isEnabled(activeNetwork)
 }
 
 /**
@@ -110,11 +113,16 @@ export interface GateioOrderBookResponse {
 
 /**
  * Fetches ticker from Gate.io spot tickers endpoint.
+ *
+ * `null` means "no price", whatever the reason. The ingester passes
+ * `heartbeatNetwork`, so the reason still reaches the venue's heartbeat (#219):
+ * a pair Gate.io does not list (HTTP 400) is an answer, any other error is not.
  */
 export async function fetchGateioTicker(
   base: string,
   quote: string,
-  baseUrl: string = GATEIO_DEFAULT_API_URL
+  baseUrl: string = GATEIO_DEFAULT_API_URL,
+  heartbeatNetwork?: NetworkName
 ): Promise<CexTicker | null> {
   const creds = getGateioCredentials()
   if (!creds) return null
@@ -129,10 +137,15 @@ export async function fetchGateioTicker(
     const res = await fetchWithTimeout(url, { headers })
     if (!res.ok) {
       log.warn({ symbol, status: res.status }, 'Gate.io ticker fetch non-ok')
+      if (heartbeatNetwork) {
+        if (res.status === 400) recordVenueReadSuccess(GATEIO_SOURCE_NAME, heartbeatNetwork)
+        else recordVenueFailure(GATEIO_SOURCE_NAME, heartbeatNetwork)
+      }
       return null
     }
 
     const records = (await res.json()) as GateioTickerRecord[]
+    if (heartbeatNetwork) recordVenueReadSuccess(GATEIO_SOURCE_NAME, heartbeatNetwork)
     if (!Array.isArray(records) || records.length === 0) {
       return null
     }
@@ -154,10 +167,12 @@ export async function fetchGateioTicker(
       last,
       baseVolume,
       quoteVolume,
-      timestamp: new Date(),
+      // The tickers endpoint returns no time field; never invent one.
+      timestamp: null,
     }
   } catch (err) {
     log.error({ symbol, err }, 'failed to fetch Gate.io ticker')
+    if (heartbeatNetwork) recordVenueFailure(GATEIO_SOURCE_NAME, heartbeatNetwork)
     return null
   }
 }
@@ -217,6 +232,18 @@ export function deriveGateioPricePoints(
   if (ticker.last <= 0) return []
 
   const now = new Date()
+  // A ticker is a quote, not a trade: zero volume, and a content-derived
+  // identity so an unchanged quote is absorbed by the unique index.
+  const identity = [
+    pair.pairKey,
+    `${pair.assetA.code}/${pair.assetB.code}`,
+    GATEIO_SOURCE_NAME,
+    String(ticker.last),
+    String(ticker.bid),
+    String(ticker.ask),
+    String(ticker.baseVolume), String(ticker.quoteVolume),
+  ].join('|')
+  const eventId = `gateio-${createHash('sha256').update(identity).digest('hex')}`
   return [
     {
       network,
@@ -225,12 +252,13 @@ export function deriveGateioPricePoints(
       pairKey: pair.pairKey,
       source: GATEIO_SOURCE_NAME,
       price: ticker.last,
-      baseVolume: ticker.baseVolume,
-      counterVolume: ticker.quoteVolume,
+      baseVolume: 0,
+      counterVolume: 0,
       ledger: 0,
       observedAt: now,
-      sourceTime: ticker.timestamp,
-      timestamp: ticker.timestamp,
+      sourceTime: null,
+      timestamp: now,
+      eventId,
     },
   ]
 }
@@ -244,14 +272,14 @@ export async function ingestGateioPair(
   const creds = getGateioCredentials()
   if (!creds) return
 
-  const ticker = await fetchGateioTicker(pair.assetA.code, pair.assetB.code)
+  const ticker = await fetchGateioTicker(pair.assetA.code, pair.assetB.code, undefined, network)
   if (!ticker) return
   if (signal?.aborted) return
 
   const points = deriveGateioPricePoints(ticker, pair, network)
   if (points.length === 0) return
 
-  await writeVenuePricePoints(GATEIO_VENUE_NAME, points, pair, network)
+  await writeVenuePricePoints(GATEIO_VENUE_NAME, points, pair, network, undefined, false)
 }
 
 export interface GateioAdapter extends VenueAdapter<WatchedPair, CexTicker>, Omit<CexAdapter, 'source'> {
@@ -260,16 +288,14 @@ export interface GateioAdapter extends VenueAdapter<WatchedPair, CexTicker>, Omi
 
 export const gateioAdapter: GateioAdapter = {
   name: GATEIO_VENUE_NAME,
-  kind: 'orderbook',
+  kind: gateioVenueDescription.kind,
   source: GATEIO_SOURCE_NAME,
-  sourceTimeCapability: { status: 'provided', semantic: 'exchange_timestamp' },
+  sourceTimeCapability: { status: 'unavailable' },
   classification: 'primary',
   type: 'Order Book',
   description: 'Gate.io centralized spot exchange',
 
-  isEnabled(_network: NetworkName): boolean {
-    return hasGateioCredentials()
-  },
+  isEnabled: gateioVenueDescription.isEnabled,
 
   getPollIntervalMs(_network: NetworkName): number {
     return config.indexer.pollIntervalMs
@@ -290,7 +316,7 @@ export const gateioAdapter: GateioAdapter = {
   },
 
   async write(points: VenuePricePoint[], _target: WatchedPair, pair: WatchedPair, network: NetworkName): Promise<void> {
-    await writeVenuePricePoints(GATEIO_VENUE_NAME, points, pair, network)
+    await writeVenuePricePoints(GATEIO_VENUE_NAME, points, pair, network, undefined, false)
   },
 
   async ingestPair(pair: WatchedPair, network: NetworkName, signal?: AbortSignal): Promise<void> {

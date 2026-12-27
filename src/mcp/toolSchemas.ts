@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { config } from '../config.js';
+import { queryNumber } from '../validation.js';
 
 /**
  * Supported HTTP methods for the `paid_call` tool.
@@ -103,10 +104,11 @@ export type LensGetPoolsArguments = z.infer<typeof LENS_GET_POOLS_ARGUMENTS_SCHE
 /**
  * Screener filters, one per REST query parameter. Coerced so an agent that
  * sends `"1000"` instead of `1000` is understood rather than refused, which is
- * also how the REST route reads them.
+ * also how the REST route reads them. The shared helper leaves a JSON number
+ * (including `0`) untouched and only rejects an empty or whitespace-only
+ * string, which plain coercion would have read as zero.
  */
-const screenerNum = (name: string) =>
-  z.coerce.number({ error: `${name} must be a valid number` }).optional();
+const screenerNum = (name: string) => queryNumber(name).optional();
 
 export const LENS_SCREEN_PAIRS_ARGUMENTS_SCHEMA = z
   .object({
@@ -126,6 +128,43 @@ export const LENS_SCREEN_PAIRS_ARGUMENTS_SCHEMA = z
   .strict();
 
 export type LensScreenPairsArguments = z.infer<typeof LENS_SCREEN_PAIRS_ARGUMENTS_SCHEMA>;
+
+/**
+ * #684 — the market-depth half of the Lens MCP tools: volumes and spreads.
+ * Both take an `asset` (required) plus optional `window` and `network`,
+ * matching the REST query parameters exactly so the tool and the route are
+ * the same call with a different transport.
+ */
+const assetArg = z
+  .string()
+  .min(1, 'asset cannot be empty')
+  .describe('Bare asset code, e.g. XLM or USDC. Not CODE:ISSUER; the answer covers every issuer of that code.');
+
+export const LENS_GET_VOLUMES_ARGUMENTS_SCHEMA = z
+  .object({
+    asset: assetArg,
+    window: z
+      .enum(['24h', '7d', '30d'])
+      .optional()
+      .describe('Lookback window (default 24h).'),
+    network: networkArg,
+  })
+  .strict();
+
+export type LensGetVolumesArguments = z.infer<typeof LENS_GET_VOLUMES_ARGUMENTS_SCHEMA>;
+
+export const LENS_GET_SPREADS_ARGUMENTS_SCHEMA = z
+  .object({
+    asset: assetArg,
+    window: z
+      .enum(['5m', '15m', '1h', '24h'])
+      .optional()
+      .describe('Lookback window for price dispersion (default 5m). Spreads measure current liquidity; use a narrow window.'),
+    network: networkArg,
+  })
+  .strict();
+
+export type LensGetSpreadsArguments = z.infer<typeof LENS_GET_SPREADS_ARGUMENTS_SCHEMA>;
 
 /**
  * Converts a Zod object schema into an MCP-compliant JSON schema dictionary.

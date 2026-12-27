@@ -1,4 +1,5 @@
 import { Queue, Worker } from 'bullmq'
+import { DEFAULT_JOB_OPTIONS } from './jobOptions'
 import { config, getNetworkConfig, type NetworkName } from '../config'
 import { prisma } from '../db'
 import { setCachedPrice } from '../redis'
@@ -6,6 +7,7 @@ import { calculateVWAP, calculateOHLCV, getAggregatedPrice } from '../aggregator
 import { getBestRoute } from '../aggregator/bestRoute'
 import { createLogger } from '../logger'
 import { runJob } from './jobMetrics'
+import { getEnvironment } from '../environment'
 
 const log = createLogger('job:aggregate-refresh')
 
@@ -21,18 +23,17 @@ function queueName(network: NetworkName): string {
 }
 
 function redisConnection() {
-  const url = process.env.REDIS_URL
+  const url = getEnvironment().REDIS_URL
   if (url) return { url }
   return { host: 'localhost', port: 6379 }
 }
 
 export function createAggregateQueue(network: NetworkName) {
-  // One attempt, pinned: BullMQ's default is already 1, but a failed run
-  // must be stored as failed, not retried forever — the next repeat fires
-  // on schedule. See src/jobs/jobMetrics.ts.
+  // DEFAULT_JOB_OPTIONS: one pinned attempt, and finished jobs
+  // trimmed to a bounded recent count (#695). See ./jobOptions.ts.
   return new Queue(queueName(network), {
     connection: redisConnection(),
-    defaultJobOptions: { attempts: 1 },
+    defaultJobOptions: DEFAULT_JOB_OPTIONS,
   })
 }
 

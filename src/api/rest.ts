@@ -1,8 +1,10 @@
+import { legacyReadPriceAccess } from './legacyAccess'
 import type { FastifyInstance } from 'fastify'
 import { resolveDecimalFormat, formatDecimal } from '../utils/decimals'
 import { listCrashes } from '../ingester/restart'
 import { listSourceFailures } from '../ingest/sourceFailures'
 import { isBootComplete } from '../health'
+import { getCachedSchemaVerification } from '../db/schemaVerify'
 import { price_requests_total } from '../metrics'
 import { getCachedPrice, setCachedPrice } from '../redis'
 import { getAggregatedPrice } from '../aggregator/vwap'
@@ -10,6 +12,7 @@ import { getBestRoute } from '../aggregator/bestRoute'
 import { pgPool } from '../db'
 import { config, getNetworkConfig, activeNetwork, type NetworkName } from '../config'
 import { isAdminConfigured } from './auth'
+import { listVenueHeartbeats } from '../venueHeartbeat'
 import '../middleware/network' // declares req.network on the FastifyRequest type
 import {
   statusResponseSchema,
@@ -157,6 +160,21 @@ export async function registerRESTRoutes(app: FastifyInstance) {
           subject: f.subject,
           at: f.at.toISOString(),
         })),
+        // #219: per venue, the last successful read, the last new row and the
+        // failed polls in a row, so a dead venue can be told from a quiet one.
+        venueHeartbeats: listVenueHeartbeats(network),
+        schema: (() => {
+          const cached = getCachedSchemaVerification()
+          return cached
+            ? {
+                valid: cached.valid,
+                coreValid: cached.coreValid,
+                missingTableCount: cached.missingTables.length,
+                missingColumnCount: cached.missingColumns.length,
+                checkedAt: cached.checkedAt,
+              }
+            : null
+        })(),
       }
     }
   )
@@ -296,12 +314,13 @@ export async function registerRESTRoutes(app: FastifyInstance) {
         reply.header('x-decimal-format', 'string')
       }
 
+      // "window" is a reserved word in Postgres: unquoted it is a syntax error.
       const result = await pgPool.query(
-        `SELECT bucket, window, vwap::numeric, sdex_vwap::numeric, amm_vwap::numeric,
+        `SELECT bucket, "window", vwap::numeric, sdex_vwap::numeric, amm_vwap::numeric,
                 volume::numeric, trade_count, open_price::numeric, close_price::numeric,
                 high_price::numeric, low_price::numeric
          FROM price_aggregates
-         WHERE pair_key = $1 AND window = $2 AND network = $3
+         WHERE pair_key = $1 AND "window" = $2 AND network = $3
          ORDER BY bucket DESC
          LIMIT $4`,
         [pairKey, window, network, limit]
@@ -406,7 +425,7 @@ export async function registerRESTRoutes(app: FastifyInstance) {
     Querystring: { thresholds?: string; liquidityFraction?: string }
   }>(
     '/impact/:assetA/:assetB',
-    { schema: { response: { 200: impactResponseSchema } } },
+    { config: legacyReadPriceAccess(), schema: { response: { 200: impactResponseSchema } } },
     async (req, reply) => {
       const { assetA, assetB } = req.params
       let thresholds: number[] = [1, 5, 10]

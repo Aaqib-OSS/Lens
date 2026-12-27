@@ -134,15 +134,15 @@ function installSeededDb() {
       return { rows: [{ amm_price: String(avg) }] }
     }
 
-    if (sql.includes('MAX(timestamp) as last_trade')) {
+    if (sql.includes('as last_trade')) {
       const rows = rowsInWindow(network, pairKey, windowMinutes)
       const newest = rows.reduce<SeedPoint | undefined>((acc, r) => (!acc || r.ageSeconds < acc.ageSeconds ? r : acc), undefined)
       return { rows: [{ last_trade: newest ? at(newest.ageSeconds) : null }] }
     }
 
-    if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) {
+    if (sql.includes('COUNT(DISTINCT source')) {
       const rows = rowsInWindow(network, pairKey, windowMinutes)
-      const sources = new Set(rows.map(r => r.poolId ?? 'sdex'))
+      const sources = new Set(rows.map(r => r.source))
       return { rows: [{ sources: String(sources.size) }] }
     }
 

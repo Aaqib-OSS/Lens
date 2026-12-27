@@ -23,18 +23,20 @@
  * 3. Checkpoints are placed **before a unit's write sequence starts, never in
  *    the middle of one** — that is the "check how each ingester writes before
  *    changing the control flow" part of #351. Writes in Lens are already
- *    atomic units: `upsertPricePoints` is one `createMany(skipDuplicates)`, the
- *    SDEX/AMM cursor advance rides together with its page upsert, the snapshot
- *    append is one `INSERT … ON CONFLICT … DO NOTHING`. So an abandoned cycle
- *    either has not started a unit — the unit is skipped and its data re-read
- *    next cycle, where `skipDuplicates` makes the replay idempotent — or it
- *    runs the unit whole. A partial write cannot survive abandonment because
- *    no checkpoint sits between statements a unit commits together.
+ *    atomic units: `upsertPricePoints` is one `INSERT … ON CONFLICT DO NOTHING`,
+ *    the SDEX/AMM cursor advance rides together with its page upsert, the
+ *    snapshot append is one `INSERT … ON CONFLICT … DO NOTHING`. So an
+ *    abandoned cycle either has not started a unit — the unit is skipped and
+ *    its data re-read next cycle, where `ON CONFLICT DO NOTHING` makes the
+ *    replay idempotent — or it runs the unit whole. A partial write cannot
+ *    survive abandonment because no checkpoint sits between statements a unit
+ *    commits together.
  */
 
 import type { NetworkName } from '../config'
 import { createLogger } from '../logger'
 import { ingester_abandoned_cycles_total } from '../metrics'
+import { getEnvironmentValue, getPrefixedEnvironmentValue } from '../environment'
 
 const log = createLogger('cycle-deadline')
 
@@ -124,13 +126,15 @@ export function getCycleDeadlineMs(venue: string, network: NetworkName): number 
 
   const venueNetworkKey = `INGEST_CYCLE_DEADLINE_MS_${venueKey}_${suffix}`
   const venueKeyEnv = `INGEST_CYCLE_DEADLINE_MS_${venueKey}`
-  const networkKey = `INGEST_CYCLE_DEADLINE_MS_${suffix}`
+  const networkKey = `INGEST_CYCLE_DEADLINE_MS_${suffix}` as const
 
+  // Venue names are open-ended, so their keys go through the prefix reader; the
+  // network and global keys are declared in src/environment.ts.
   const resolved =
-    readDeadlineMs(process.env[venueNetworkKey], venueNetworkKey) ??
-    readDeadlineMs(process.env[venueKeyEnv], venueKeyEnv) ??
-    readDeadlineMs(process.env[networkKey], networkKey) ??
-    readDeadlineMs(process.env.INGEST_CYCLE_DEADLINE_MS, 'INGEST_CYCLE_DEADLINE_MS') ??
+    readDeadlineMs(getPrefixedEnvironmentValue(venueNetworkKey), venueNetworkKey) ??
+    readDeadlineMs(getPrefixedEnvironmentValue(venueKeyEnv), venueKeyEnv) ??
+    readDeadlineMs(getEnvironmentValue(networkKey), networkKey) ??
+    readDeadlineMs(getEnvironmentValue('INGEST_CYCLE_DEADLINE_MS'), 'INGEST_CYCLE_DEADLINE_MS') ??
     DEFAULT_CYCLE_DEADLINE_MS
 
   return resolved

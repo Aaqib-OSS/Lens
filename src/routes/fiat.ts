@@ -5,6 +5,7 @@ import { apiError } from '../errors'
 import { createLogger } from '../logger'
 import { parseAssetRef, usdPriceOf } from '../pricing/usdPrice'
 import { normalizeAssetCode } from './tvl'
+import { getEnvironment } from '../environment'
 
 const log = createLogger('routes:fiat')
 
@@ -61,7 +62,7 @@ function builtInRateTable(): FiatRateTable {
  * Invalid or absent configuration is never fatal: invalid payloads log a warning and fall back
  * to the built-in static reference table.
  */
-export function resolveFiatRateTable(rawJson: string | undefined = process.env.FIAT_RATES_JSON): FiatRateTable {
+export function resolveFiatRateTable(rawJson: string | undefined = getEnvironment().FIAT_RATES_JSON): FiatRateTable {
   if (!rawJson || rawJson.trim() === '') {
     return builtInRateTable()
   }
@@ -134,6 +135,19 @@ export function resolveFiatRateTable(rawJson: string | undefined = process.env.F
  * route running its own code-only, highest-volume SQL.
  */
 const FIAT_USD_PRICE_WINDOW_MINUTES = 1440
+
+/**
+ * Round a fiat price for the response.
+ *
+ * 1 or more: four decimals. Less than 1: six significant digits, because four
+ * decimals turn a real price into 0 (0.00003 became 0) or move it a long way
+ * (0.00016 became 0.0002, 25% too high). This route answers 404 when it has no
+ * price, so a price that exists must never be sent as 0.
+ */
+export function roundFiatPrice(price: number): number {
+  if (price > 0 && price < 1) return parseFloat(price.toPrecision(6))
+  return parseFloat(price.toFixed(4))
+}
 
 export async function registerFiatRoutes(app: FastifyInstance) {
   const rateTable = resolveFiatRateTable()
@@ -223,7 +237,7 @@ export async function registerFiatRoutes(app: FastifyInstance) {
     }
 
     const fiatPerUsd = rateTable.rates[currencyStr]
-    const priceInFiat = parseFloat((baseUsdPrice * fiatPerUsd).toFixed(4))
+    const priceInFiat = roundFiatPrice(baseUsdPrice * fiatPerUsd)
     const rateAgeSeconds = Math.max(0, Math.round((Date.now() - rateTable.asOfMs) / 1000))
     const isStale = rateAgeSeconds > FIAT_STALE_THRESHOLD_SECONDS
     const priceAgeSeconds =

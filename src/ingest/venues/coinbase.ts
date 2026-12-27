@@ -17,10 +17,12 @@
  * Issue: #644
  */
 
-import { config, activeNetwork, getNetworkConfig, type NetworkName } from '../../config'
+import { config, activeNetwork, type NetworkName } from '../../config'
 import { createLogger } from '../../logger'
+import { recordVenueReadSuccess, recordVenueFailure } from '../../venueHeartbeat'
 import type { AssetId, WatchedPair } from '../../types'
 import type { VenueAdapter, VenuePricePoint } from './types'
+import { coinbaseVenueDescription } from './descriptions'
 import { CoinbaseAdapter, type CoinbaseProduct, type CoinbaseTicker } from '../cex/coinbase'
 import {
   getLastPrice,
@@ -31,15 +33,14 @@ import {
 
 const log = createLogger('ingester:coinbase')
 
-export const COINBASE_VENUE_NAME = 'Coinbase'
-export const COINBASE_SOURCE_NAME = 'coinbase_cex'
+export const COINBASE_VENUE_NAME = coinbaseVenueDescription.name
+export const COINBASE_SOURCE_NAME = coinbaseVenueDescription.source
 
 const NETWORKS: readonly NetworkName[] = ['testnet', 'mainnet']
 
 /** Whether the Coinbase venue is switched on for `network`. */
 export function isCoinbaseEnabled(network: NetworkName): boolean {
-  // Optional chaining: tests stub getNetworkConfig with partial blocks.
-  return getNetworkConfig(network).coinbase?.enabled === true
+  return coinbaseVenueDescription.isEnabled(network)
 }
 
 /**
@@ -180,23 +181,29 @@ export async function ingestCoinbasePair(
   signal?: AbortSignal,
 ): Promise<void> {
   if (signal?.aborted) return
-  if (!isCoinbaseEnabled(network)) return
+  if (!isCoinbaseEnabled(network) || !isCoinbasePricedPair(pair, network)) return
 
+  // The client answers null instead of throwing. Coinbase lists every pair the
+  // allow-list lets through, so no product and no ticker are failed reads (#219).
   const product = await discoverCoinbaseProduct(pair, network)
-  if (!product || signal?.aborted) return
-
-  const ticker = await getClient().fetchTicker(product.base, product.quote)
-  if (!ticker || signal?.aborted) return
+  if (signal?.aborted) return
+  const ticker = product && (await getClient().fetchTicker(product.base, product.quote))
+  if (signal?.aborted) return
+  if (!ticker) {
+    recordVenueFailure(COINBASE_SOURCE_NAME, network)
+    return
+  }
+  recordVenueReadSuccess(COINBASE_SOURCE_NAME, network)
 
   const points = deriveCoinbasePricePoints(ticker, pair, network)
   if (points.length === 0) return
 
-  await writeVenuePricePoints(COINBASE_VENUE_NAME, points, pair, network, signal)
+  await writeVenuePricePoints(COINBASE_VENUE_NAME, points, pair, network, signal, false)
 }
 
 export const coinbaseAdapter: VenueAdapter<CoinbaseProduct, CoinbaseTicker> = {
   name: COINBASE_VENUE_NAME,
-  kind: 'orderbook',
+  kind: coinbaseVenueDescription.kind,
   source: COINBASE_SOURCE_NAME,
   // An exchange quote, not a Stellar trade: never part of the published
   // on-chain price, the TWAP/VWAP or the last-trade age (#742). Stated here
@@ -209,9 +216,7 @@ export const coinbaseAdapter: VenueAdapter<CoinbaseProduct, CoinbaseTicker> = {
   description:
     'Coinbase Exchange centralized spot exchange (public ticker, no API key); off unless enabled per network',
 
-  isEnabled(network: NetworkName): boolean {
-    return isCoinbaseEnabled(network)
-  },
+  isEnabled: coinbaseVenueDescription.isEnabled,
 
   getPollIntervalMs(_network: NetworkName): number {
     return config.indexer.pollIntervalMs
@@ -232,7 +237,7 @@ export const coinbaseAdapter: VenueAdapter<CoinbaseProduct, CoinbaseTicker> = {
   },
 
   async write(points: VenuePricePoint[], _target: CoinbaseProduct, pair: WatchedPair, network: NetworkName): Promise<void> {
-    await writeVenuePricePoints(COINBASE_VENUE_NAME, points, pair, network)
+    await writeVenuePricePoints(COINBASE_VENUE_NAME, points, pair, network, undefined, false)
   },
 
   async ingestPair(pair: WatchedPair, network: NetworkName, signal?: AbortSignal): Promise<void> {

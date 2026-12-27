@@ -22,7 +22,7 @@ worker, ingester or scheduler process:
 | WebSocket server | `graphql-transport-ws` subscriptions on `/graphql`; local fan-out plus cross-instance fan-out over Redis pub/sub | `src/ws/fanout.ts`, `src/ws/` |
 | Venue ingesters | One infinite poll loop per (venue × enabled network) for **SDEX**, **Horizon AMM**, **Soroswap**, **Aquarius** | registry `src/ingest/venues/index.ts`, started in `main()` (`src/index.ts`) via `startVenueAdapter` (`src/ingest/venues/runner.ts`) |
 | Snapshot ingester | Appends one `price_snapshots` row per active pair at every minute boundary, per network | `src/ingest/snapshot.ts` |
-| BullMQ workers | `aggregate-refresh` (one queue/worker per network), `snapshot-retention` (hourly), `price_points` partition maintenance (hourly) — **in the same process** | `src/jobs/aggregateRefresh.ts`, `src/jobs/snapshotRetention.ts`, `src/jobs/pricePointsPartitionJob.ts` |
+| BullMQ workers | `aggregate-refresh` (one queue/worker per network), `snapshot-retention` (hourly), `oracle-retention` (hourly), `price-points-retention` (hourly, **only when `PRICE_POINTS_RETENTION_ENABLED=true`**), `price_points` partition maintenance (hourly), `price_aggregates` retention (hourly) — **in the same process** | `src/jobs/aggregateRefresh.ts`, `src/jobs/snapshotRetention.ts`, `src/jobs/oracleRetention.ts`, `src/jobs/pricePointsRetention.ts`, `src/jobs/pricePointsPartitionJob.ts`, `src/jobs/priceAggregatesRetention.ts` |
 | Webhook dispatcher | Threshold alerts, delivered inline after each ingested price write | `src/webhookDispatcher.ts`, `src/alerts/delivery.ts` |
 | Schema migration | `prisma migrate deploy` runs **at every boot, before the API listens** — committed migrations only, never a diff of the live schema (#233). On a database that predates the migration history the baseline is recorded as applied first, without running it | `applyMigrations()` in `src/db/migrate.ts`, called from `main()` (`src/index.ts`) — doc: [`docs/database-migrations.md`](database-migrations.md) |
 | Middleware | Network selector, API-key auth, per-key/IP rate limits, the per-instance global request ceiling (`GLOBAL_RATE_LIMIT_MAX`, sheds with 503), x402 payment gate, cache policy, HTTP metrics | `src/app.ts` registration order |
@@ -43,13 +43,93 @@ worker, ingester or scheduler process:
    `aggregate refresh worker skipped (redis unavailable)`. **No fallback is installed for this one.**
 8. Snapshot retention: prune once, then schedule hourly — on Redis failure warn
    `falling back to an in-process hourly prune` and install an in-process `setInterval`.
-9. Price-points partition maintenance: same pattern, same in-process hourly fallback.
-10. Ingesters started per network through `restartIngester`: a crash is logged
+9. Oracle comparison retention (`oracle_comparisons`): prune once at boot, then
+   schedule hourly — on Redis failure close what was created and fall back to an
+   hourly in-process `setInterval`.
+10. Price-points retention (**only when `PRICE_POINTS_RETENTION_ENABLED=true`**,
+    off by default): prune once in the background, then schedule hourly — on
+    Redis failure warn `falling back to hourly in-process prune` and install
+    an in-process `setInterval`. When disabled, log `price points retention
+    disabled` and start nothing; no raw row is deleted.
+11. Price-points partition maintenance: same pattern, same in-process hourly fallback.
+12. `price_aggregates` retention: scheduled hourly, with no run at boot, and the
+    same in-process hourly fallback (on failure warn
+    `price_aggregates retention worker unavailable; falling back to hourly
+    in-process prune`) — policy in §1a.
+13. Ingesters started per network through `restartIngester`: a crash is logged
     (`ingester crashed; restarting in 10s`) and restarted after 10 s, isolated
     per `(venue, network)` — one dying ingester does not affect the others.
-11. `markBootComplete()` — **last**, and only once every ingester above is
+14. `markBootComplete()` — **last**, and only once every ingester above is
     running: until that line `GET /ready` answers 503, keeping a starting
     instance out of the load balancer (`src/index.ts`, `src/health.ts`).
+
+### 1a. Data retention policy
+
+Four tables gain rows as long as the service is up, whatever anyone asks of them,
+and Lens bounds each of them. The rule for every one of them is the same:
+**delete in bounded batches, per network, only what no answer can still depend
+on, and never let the job take the service down.**
+
+| Table | What grows | What is deleted | What is never deleted | Job |
+|---|---|---|---|---|
+| `price_snapshots` | 1 row/pair/network/min | rows older than `SNAPSHOT_RETENTION_DAYS` (30) | — | `src/jobs/snapshotRetention.ts` |
+| `price_points` | 1 row/trade | only with `PRICE_POINTS_RETENTION_ENABLED=true`: rows older than `PRICE_POINTS_RETENTION_DAYS` (30), **after** rolling them up | the rollups it writes | `src/jobs/pricePointsRetention.ts`, partitions by `src/jobs/pricePointsPartitionJob.ts` |
+| `price_aggregates` | 4 rows/pair/network/min (`1m`, `5m`, `1h`, `24h`, one bucket per minute per window) | rows older than `PRICE_AGGREGATES_RETENTION_DAYS` (30) **and** older than the series' keep floor | hour-aligned `1h` rows (the long-term hourly rollups); the newest `PRICE_AGGREGATES_KEEP_ROWS` (1000) rows of every series | `src/jobs/priceAggregatesRetention.ts` |
+| `lending_rates` | history rows per rate update | rows past `RATE_RETENTION_DAYS` (30) | — | `src/jobs/lendingRateRetention.ts` |
+
+**`price_aggregates` in detail (#691).** `aggregateRefresh.ts` upserts one row
+per window per pair every minute, and each upsert lands on a bucket that is the
+current minute — so four new primary keys appear every minute and nothing was
+ever removed. That is 172,800 rows per pair per network per month, on every
+network, forever.
+
+The job prunes per `(network, pair_key, window)` series, and a row is deleted
+only when **all** of these hold:
+
+- it is older than the series' **keep floor**: the bucket of the
+  `PRICE_AGGREGATES_KEEP_ROWS`-th newest row of that same series. This is the
+  bound that makes the prune invisible to readers — `GET
+  /price/:assetA/:assetB/history` has **no time predicate at all** (`ORDER BY
+  bucket DESC LIMIT n`, `src/api/rest.ts`), so its answer for a series is simply
+  that series' newest `n` rows, `n ≤ HISTORY_MAX_LIMIT` (1000). Keeping 1000
+  means no page can come back shorter or different because the job ran, even for
+  a pair whose ingestion broke months ago and whose every row is therefore old.
+  A series with fewer rows than the keep count is not touched at all.
+- it is older than `PRICE_AGGREGATES_RETENTION_DAYS`, so a caller naming a
+  recent range (`from`/`to` in the GraphQL `priceHistory`, the screener's newest
+  `24h` row) is untouched whatever the row counts do. What the horizon does cost
+  is granularity in the past: a range older than 30 days is answered by the
+  hourly rollups instead of the per-minute rows, which is the whole point of
+  keeping them.
+- it is **not** an hour-aligned `1h` row. `rollupOldPricePoints`
+  (`src/jobs/pricePointsRetention.ts`) writes one `1h` row per
+  `(network, pair_key, hour)` from the raw `price_points` it is about to delete,
+  and that row is the only copy of history older than 30 days — so the shape
+  `window = '1h' AND bucket = date_trunc('hour', bucket)` is exempt whatever its
+  age. In the live table the refresher's top-of-hour `1h` row and the rollup's
+  row are the *same* primary key, so this exempts the hourly history itself, not
+  a duplicate of it; an hour-aligned `1m`/`5m`/`24h` bucket is a rolling row and
+  is pruned once it ages out.
+- it is not locked: batches use `FOR UPDATE SKIP LOCKED`, `LIMIT
+  PRICE_AGGREGATES_PRUNE_BATCH_SIZE` (1000) and yield between batches, so a
+  concurrent refresher is never made to wait and the lock footprint stays inside
+  one series.
+
+Settings: `PRICE_AGGREGATES_RETENTION_DAYS`, `PRICE_AGGREGATES_PRUNE_BATCH_SIZE`,
+`PRICE_AGGREGATES_KEEP_ROWS`, `PRICE_AGGREGATES_PRUNE_MAX_BATCHES` (`.env.example`). Counter:
+`price_aggregates_pruned_total{network}`. Series are watched pairs × 4 windows
+(no `DISTINCT` table scan), each run is capped by max batches, and first run is
+scheduled hourly rather than blocking startup. GraphQL `priceHistory` ranges
+older than 30 days return only hourly `1h` rows, not other windows.
+
+If Redis is down the schedule fails over to an hourly in-process prune (§2), so
+the table stays bounded with no queue; if the in-process prune itself fails it is
+logged (`price_aggregates prune failed`) and retried on the next tick —
+**startup never exits over it**. `PRICE_AGGREGATES_KEEP_ROWS` is only a promise
+while the history route caps its page there:
+`src/__tests__/priceAggregatesRetention.test.ts` asserts the two are equal, so
+raising the route limit without the env default fails a test rather than
+silently truncating someone's chart.
 
 ### Supporting services (`docker-compose.yml`)
 
@@ -88,10 +168,99 @@ API keys/usage. It is the source of truth; Redis is only a cache
 
 | | Behaviour |
 |---|---|
-| Down at **boot** | `pgPool.connect()` rejects → `fatal startup error` → **process exits 1**. Nothing serves. |
+| Down at **boot** | `connectAndReportTimeLimits()` (`pgPool.connect()`) rejects → `fatal startup error` → **process exits 1**. Nothing serves. |
 | Down at **runtime** | Queries throw → affected routes return 5xx. `/status` itself queries the DB, so it fails too. |
 | Where you see it | `GET /status` refused/500 **and `GET /ready` → 503 with `checks.postgres.status: "down"`** (the probe also asserts the schema exists via `to_regclass('public.indexer_state')`, so a reachable-but-unmigrated database reports not-ready too); `GET /metrics` → `http_requests_total{status_class="5xx"}` rising, `db_query_duration_seconds` tail; pino error logs. |
 | Recovery | Restore the nightly dump (`docs/backup-restore.md`, produced by `db-backup.yml`), or re-ingest from chain — Lens data is re-derivable by ingesting again (`docs/DEPLOY_MAINNET.md`). |
+
+### Query time limits — `DB_STATEMENT_TIMEOUT_MS`, `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS`
+
+`node-postgres` cannot cancel a query from the client, so without a server-side
+limit one slow query holds a pooled connection for as long as it runs, and
+`DB_POOL_SIZE` of them stop every route on the instance. `src/db.ts` sends two
+limits as startup parameters on every new `pgPool` connection:
+
+| Setting | Default | What Postgres does | What Lens sees |
+|---|---|---|---|
+| `DB_STATEMENT_TIMEOUT_MS` | `30000` | Cancels the statement (SQLSTATE `57014`, "canceling statement due to statement timeout"). | `queryTimeoutKind(err) === 'statement'`; counted in `db_query_timeouts_total{kind="statement"}`; an HTTP request gets **503 `DB_QUERY_TIMEOUT`**. The connection is healthy and goes back to the pool. |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | `60000` | Ends a session idle inside an open transaction (SQLSTATE `25P03`), releasing its locks. | Counted in `db_query_timeouts_total{kind="idle_in_transaction"}`; the holder's next query fails and the pool discards the dead connection. |
+
+`0`, `off` or `false` turns either one off. An unparsable value falls back to the
+default — it never stops start-up. At boot, the log line
+`postgres session time limits` shows what was requested and what the server
+actually applied (read back from `pg_settings`); a mismatch is logged as a
+warning, never fatal.
+
+**Deliberate long work is exempt.** It uses `DB_LONG_RUNNING_STATEMENT_TIMEOUT_MS`
+(default `0` = no limit; set it to give long work a longer limit instead of none):
+
+- Retention deletes and the price_points rollup (`src/jobs/*Retention.ts`) and
+  partition maintenance (`src/jobs/pricePointsPartitionJob.ts`) run in-process
+  through `longRunningDb`: each statement runs in its own transaction with
+  `set_config('statement_timeout', …, true)` (= `SET LOCAL`), so the limit ends
+  with the transaction and the connection returns to the pool with its normal limit.
+- `scripts/backfill.ts` and `scripts/migrate-price-points-partitioning.ts` call
+  `useLongRunningStatementTimeout()` first, which sets the long-running limit on
+  every connection the script opens. Run scripts on a direct connection (point
+  `DATABASE_URL` at the `DIRECT_DATABASE_URL` value), not through a transaction pooler.
+
+Both overrides also beat a role-level default (below): a session or `SET LOCAL`
+value takes precedence over `ALTER ROLE … SET`.
+
+**Prisma is not covered.** `prisma` opens its own connections from its own URL.
+Its queries are short ORM reads and writes, and adding a startup option to its
+URL has no fallback: a pooler that rejected it would fail every Prisma query at
+once. A role-level default (below) covers Prisma too, if you need it.
+
+**Through a connection pooler.** The limits are startup parameters, and how a
+pooler treats those decides the outcome. PgBouncer only accepts the startup
+parameters it knows (client_encoding, DateStyle, TimeZone,
+standard_conforming_strings, application_name, plus anything in
+`track_extra_parameters`) — in every `pool_mode`:
+
+| Pooler setup | Result |
+|---|---|
+| Direct connection, or a pooler that passes startup parameters through | Limits apply to every session. |
+| PgBouncer, default config | Refuses the connection with `unsupported startup parameter: statement_timeout`. Lens recognises this (`isUnsupportedStartupParameterError`), drops both limits from the pool, logs `database refused statement_timeout/idle_in_transaction_session_timeout as startup parameters`, sets `db_statement_timeout_seconds` to `0`, and reconnects. **The service keeps running with no limit.** |
+| PgBouncer with the parameters in `ignore_startup_parameters` | PgBouncer accepts and silently drops them — **no limit**. The boot warning `postgres did not apply the requested time limit` is the only sign. |
+| PgBouncer `track_extra_parameters` | Not an option: PgBouncer can only track parameters Postgres reports back to the client, and `statement_timeout` is not one of them. |
+
+In transaction pool mode a session-level `SET statement_timeout` is not a fix
+either: the next transaction may run on a different server connection, and the
+setting stays behind on that backend for whichever client gets it next.
+`SET LOCAL` *is* safe, because the pooler pins a client to one server connection
+for the length of a transaction — that is why `longRunningDb` uses it.
+
+**What works through a transaction pooler** is a role-level default, applied by
+Postgres itself whenever the pooler opens a server connection, for every client
+(including Prisma):
+
+```sql
+ALTER ROLE lens SET statement_timeout = '30s';
+ALTER ROLE lens SET idle_in_transaction_session_timeout = '60s';
+```
+
+> **Warning — role-wide scope:** `ALTER ROLE ... SET` applies to **every**
+> connection and service that authenticates as that Postgres role, not just
+> Lens. If Lens shares a database and role with another service through a
+> connection pooler, those 30s / 60s limits will reach that service's queries as
+> well unless it uses a dedicated Postgres role or overrides the limits per
+> session/transaction.
+
+Then set `DB_STATEMENT_TIMEOUT_MS=0` and `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS=0` so
+Lens does not send startup parameters the pooler would refuse. `longRunningDb`
+still lifts the limit per transaction for retention and partition work. Undo with
+`ALTER ROLE lens RESET statement_timeout` (and the same for
+`idle_in_transaction_session_timeout`); both take effect on new connections only.
+
+How this was established: the direct-connection behaviour, the role-level
+default and its overrides were run against Postgres 15
+(`tests/dbStatementTimeout.integration.test.ts`, also run in CI's "Migration
+drift & deploy" job). The PgBouncer rows come from PgBouncer's documented
+handling of startup parameters and were not run against a live PgBouncer. The
+fallback path is unit-tested with the rejection error. Other poolers (e.g.
+Supabase's Supavisor) were not tested: check the boot log line
+`postgres session time limits` after deploying behind one.
 
 ### Redis — `REDIS_URL`
 
@@ -163,14 +332,31 @@ UptimeRobot monitor pings `GET /status` every 5 minutes.
 
 ### Environment variables
 
-There is **no central env validation** (#338): `WATCHED_PAIRS` format throws at
-startup (`parseWatchedPairs`, `src/config.ts` → fatal exit 1), everything else
-is read directly from `process.env` at first use. Common misconfigurations and
-their exact symptoms:
+Every variable is declared in `src/environment.ts`, the only file under `src/`
+that reads `process.env`. At start-up the service goes over all of them and logs
+one warning (component `startup`, field `envVar`) for each value that cannot mean
+what it says. The warning names the variable, never the value. A number that is
+not a number, or a service address that is not a URL, is ignored and the default
+is used.
+
+Clean-up jobs differ, because a guess there deletes rows. A setting that is not a
+number makes the job refuse to run, with two exceptions. The audit clean-up
+(`VENUE_DISPERSION_RETENTION_DAYS`, `QUARANTINED_PRICE_POINT_RETENTION_DAYS`,
+`ORACLE_PUBLICATION_RETENTION_DAYS`, `AUDIT_PRUNE_*`) logs an error and goes on
+with its default, so it still deletes. A blank `PRICE_AGGREGATES_RETENTION_DAYS`
+is read as 0 days: the job runs and keeps only the newest
+`PRICE_AGGREGATES_KEEP_ROWS` rows of each series. Leave a variable out to get its
+default.
+
+A bad value stops the start only where the table says so, and in production a
+missing `DATABASE_URL` does too. Common misconfigurations and their exact
+symptoms:
 
 | Misconfiguration | Symptom | Signal |
 |---|---|---|
 | Bad `DATABASE_URL` | Process never starts | log `fatal startup error`, exit 1 |
+| `DATABASE_URL` unset with `NODE_ENV=production` | Process never starts | `[config] DATABASE_URL is required in production`, exit 1 |
+| `GRAPHQL_MAX_QUERY_DEPTH` or `PRICE_POINTS_RETENTION_DAYS` not a positive number | Process never starts | an error that names the variable, exit 1 |
 | Bad `REDIS_URL` | Runs, uncached | boot warn `redis unavailable, continuing without cache`; `X-Cache: MISS` forever on `/price` |
 | `ORACLE_PAYMENT_ADDRESS` unset | Payment gating silently off — **gated data served free** | log `x402 gating disabled`; no 402s from `/price` |
 | `ADMIN_TOKEN` unset | Admin surface unusable (by design) | every `POST/DELETE /admin/keys` and `/admin/usage*` → **401** `code: admin_unauthorized` (`isAdminAuthorized`, `src/api/auth.ts`), counted in `admin_auth_failures_total` on `GET /metrics` |
@@ -178,6 +364,42 @@ their exact symptoms:
 | `GLOBAL_RATE_LIMIT_MAX` invalid (not a positive integer) | Process never starts | `buildApp` throws → `fatal startup error`, exit 1. Default ceiling when unset: 1000 req/min per instance, with expensive route templates shed at 80% and health probes exempt (`src/middleware/globalRateLimit.ts`) |
 | `READINESS_REDIS_CHECK=false` | Redis dropped from readiness | `GET /ready` no longer fails when Redis is down |
 | Bad `WATCHED_PAIRS` | Process never starts | log `fatal startup error` with the parse error, exit 1 |
+| Bad `PEGGED_ASSETS`, or an unknown `LOG_LEVEL` | Process never starts | the error is thrown while the settings load, exit 1 |
+| `DB_STATEMENT_TIMEOUT_MS` too low | Routes return **503 `DB_QUERY_TIMEOUT`** for slow queries | `db_query_timeouts_total{kind="statement"}` rising |
+| Startup parameters refused by a pooler | Runs, **without query time limits** | boot warn `database refused statement_timeout/idle_in_transaction_session_timeout as startup parameters`; `db_statement_timeout_seconds` = 0 |
+
+---
+
+### Price points retention — `PRICE_POINTS_RETENTION_ENABLED` (off by default)
+
+`src/jobs/pricePointsRetention.ts` rolls raw `price_points` rows older than
+`PRICE_POINTS_RETENTION_DAYS` (default 30) into 1-hour `price_aggregates`
+buckets and then deletes the raw rows in batches. It runs hourly (plus once
+at boot) **only when `PRICE_POINTS_RETENTION_ENABLED=true`**; with the default
+`false`, startup logs `price points retention disabled` and no raw row is
+deleted. Losing Redis does not stop it once enabled: scheduling falls back to
+an hourly in-process timer, like the other retention jobs.
+
+Before turning it on, check:
+
+1. **The window is the one you mean.** `PRICE_POINTS_RETENTION_DAYS` is read
+   once and shared with partition maintenance; it must be a positive number
+   or start-up fails. Raw rows younger than the window are never touched, but
+   anything older is deleted after roll-up — downstream readers of raw rows
+   (for example 30-day volume windows) must fit inside it.
+2. **Aggregates are being written.** After the first run, confirm
+   `price_aggregates` has `1h` buckets covering the oldest raw day and the
+   log line `rolled up and pruned raw price points older than retention
+   window` (or the `price_points_rolled_up_total` /
+   `price_points_pruned_total` metrics) moved. If the roll-up fails, the
+   delete is aborted and history is kept.
+3. **You have a backup you can restore** (see §5): the prune cannot be undone.
+4. **Only then consider `PRICE_POINTS_DROP_EXPIRED=true`.** Partition
+   maintenance drops an expired partition only when it is empty; a partition
+   that still holds raw rows is retained and logged as `refused to drop
+   expired price_points partitions that still hold raw rows`. That log line
+   means the retention job has not drained that day yet (or is still off) —
+   it is the safeguard working, not an error to silence by dropping by hand.
 
 ---
 
@@ -265,9 +487,12 @@ Public Prometheus exposition (`src/metrics.ts`, route in `src/app.ts`).
 | `http_requests_total{method,route,status_class}` | Rate and 5xx ratio; `route` is the route *template*, `status_class` is `2xx/4xx/5xx` — both deliberately bounded |
 | `http_request_duration_seconds` | Latency histogram with Lens-specific buckets (5 ms … 10 s); p95 recipe in `README.md` and `docs/http-metrics.md` |
 | `db_query_duration_seconds` | Postgres query latency (includes pool wait — the timer wraps `pgPool.query`) |
+| `db_query_timeouts_total{kind}` | Statements cancelled at `DB_STATEMENT_TIMEOUT_MS` (`statement`) / sessions ended at `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` (`idle_in_transaction`). A rising `statement` rate means queries are slower than the limit — look at `db_query_duration_seconds` and the slow-query log before raising it |
+| `db_statement_timeout_seconds` | The statement limit new pool connections request; `0` = none (off, or a pooler refused it — see "Query time limits") |
 | `api_key_auth_failures_total{reason}`, `admin_auth_failures_total` | Auth failures by bounded reason (`missing`/`malformed`/`unknown`/`revoked`/`expired`; admin counted separately) |
 | `rate_limit_rejections_total{scope}`, `global_shed_requests_total` | Per-key/IP limiter 429s (`key`/`ip`) and per-instance ceiling sheds (503) |
 | `x402_payments_received_total`, `price_requests_total` | Payment/request counters |
+| `price_points_pruned_total{network}`, `price_points_rolled_up_total{network}`, `price_aggregates_pruned_total{network}` | Retention counters, per network (§1a). Flat while ingestion is healthy = the prune is not running (Redis fallback, or a failing job in the logs) |
 
 **Known blind spots:** no gauge for Redis state, no gauge for the pg pool
 (see #339 in §4), no queue-lag metric, no webhook-delivery metric.
@@ -352,9 +577,10 @@ tracking issues for the batch this runbook was filed in.
 3. **No graceful shutdown** (#347, §4): in-flight requests are cut and WS
    clients are dropped without a close frame.
 4. **Ingestion pauses for the restart, then resumes from persisted cursors.**
-   Cursor state lives in `indexer_state`, writes are idempotent
-   (`skipDuplicates` in `upsertPricePoints`, `ON CONFLICT DO NOTHING` on
-   snapshots), so replay after restart is safe; the gap is the trades that
+    Cursor state lives in `indexer_state`, writes are idempotent
+    (`ON CONFLICT DO NOTHING` in `upsertPricePoints`, snapshots), so replay
+    after restart is safe; the gap is the trades that
+
    happened while the process was down (visible as missing `price_points` for
    that window and a lag spike in `/status`).
 5. **In-memory state is lost:** rate-limit windows (429 counters reset), WS

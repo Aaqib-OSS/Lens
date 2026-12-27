@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { config, activeNetwork } from '../config.js';
+import { describeVenues } from '../ingest/venues/descriptions.js';
+import { getEnvironment } from '../environment.js';
 
 /**
  * A resource an agent can attach to its context once, rather than re-fetching by
@@ -81,12 +83,14 @@ function computeVersion(text: string): string {
  * `rootDir` is `src` and `outDir` is `dist`.
  */
 function openapiPath(): string {
-  if (process.env.MCP_OPENAPI_PATH) return process.env.MCP_OPENAPI_PATH;
+  const configured = getEnvironment().MCP_OPENAPI_PATH
+  if (configured) return configured;
   return join(__dirname, '..', '..', 'openapi.json');
 }
 
 /**
- * The default set of Lens resources, derived only from `config` and the on-disk
+ * The default set of Lens resources, derived only from `config`, the
+ * database-free venue descriptions, and the on-disk
  * OpenAPI document — deliberately with no database dependency, for the same
  * reason {@link createLensPriceQueries} lives in its own module: a process that
  * does not opt into Lens's own price data should not pay for importing `pg` and
@@ -129,12 +133,11 @@ export function defaultResources(options: LensResourceOptions = {}): LensResourc
       read: () => ({
         data: {
           network: activeNetwork,
-          venues: [
-            { name: 'SDEX', source: 'SDEX', kind: 'orderbook', enabled: true },
-            { name: 'AMM', source: 'AMM', kind: 'orderbook', enabled: true },
-            { name: 'Soroswap', source: 'soroswap_amm', kind: 'amm', enabled: config.soroswap.enabled },
-            { name: 'Aquarius', source: 'aquarius_amm', kind: 'amm', enabled: config.aquarius.enabled },
-          ],
+          // Built from the shared, database-free venue descriptions the
+          // adapters themselves read (#686), so this list cannot drift from
+          // `registeredVenues` the way the old hand-written one did. No
+          // Horizon/RPC URLs here: name, source, kind and enabled only.
+          venues: describeVenues(activeNetwork),
         },
         lastModified: BOOT_TIME,
       }),

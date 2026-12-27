@@ -48,8 +48,9 @@ import { registerFiatRoutes } from './routes/fiat'
 import { registerGlobalRateLimit, parseGlobalRateLimit } from './middleware/globalRateLimit'
 import { getMetrics, rate_limit_rejections_total } from './metrics'
 import { loggerOptions, createDestination } from './logger'
-import { isPoolExhaustionError, recordPoolExhaustion } from './db'
+import { databaseErrorReply } from './db'
 import { createCorsDelegator, type CorsConfig } from './cors'
+import { getEnvironment } from './environment'
 
 /**
  * Routes the rate limiter skips.
@@ -154,7 +155,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   // that req.apiKey is populated when the limiter evaluates its per-key quota
   // (both run in the onRequest phase, in registration order). Disabled when
   // REQUIRE_API_KEY=false. Routes marked `config.public` bypass auth.
-  if (process.env.REQUIRE_API_KEY !== 'false') {
+  if (getEnvironment().REQUIRE_API_KEY !== 'false') {
     await app.register(registerApiKeyAuth)
   } else {
     app.log.warn('[auth] REQUIRE_API_KEY=false — API key authentication disabled')
@@ -169,14 +170,20 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   // requests fall back to a conservative shared limit keyed by IP. The IP
   // fallback is overridable via RATE_LIMIT_IP_MAX so load tests (which flood
   // from a single IP without a key) can measure the endpoint, not the limiter.
-  const ipRateLimitMax = parseInt(process.env.RATE_LIMIT_IP_MAX ?? String(RATE_LIMITS.ipDefault), 10)
+  const ipRateLimitMax = parseInt(getEnvironment().RATE_LIMIT_IP_MAX ?? String(RATE_LIMITS.ipDefault), 10)
   await app.register(rateLimit, {
     max: (req) => req.apiKey?.ratePerMin ?? ipRateLimitMax,
     timeWindow: '1 minute',
     keyGenerator: (req) => req.apiKey?.id ?? req.ip,
     // PROBE_PATHS, not just /status: /live and /ready are polled by the
     // platform on a fixed interval and must never be rate limited.
-    allowList: (req) => PROBE_PATHS.has(req.url),
+    // Match the routed path, not req.url (#662): the raw URL carries the
+    // query string (`/status?network=mainnet`), so comparing it verbatim
+    // missed exactly the form a network-aware poller sends and 429'd it.
+    // routeOptions.url is the bare registered path for both the bare and
+    // `/v1/...` forms (rewriteUrl strips the prefix before routing); the
+    // query-stripping fallback mirrors globalRateLimit for unmatched routes.
+    allowList: (req) => PROBE_PATHS.has(req.routeOptions?.url ?? req.url.split('?')[0]),
     errorResponseBuilder: (req, context) => {
       rate_limit_rejections_total.inc({ scope: req.apiKey ? 'key' : 'ip' })
       const seconds = typeof context.after === 'number' ? context.after : (Math.ceil(context.ttl / 1000) || 60)
@@ -207,7 +214,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   // The per-instance ceiling runs after the per-key/IP limiter. Health checks
   // bypass it, and expensive route templates are shed before other routes.
-  registerGlobalRateLimit(app, parseGlobalRateLimit(process.env.GLOBAL_RATE_LIMIT_MAX))
+  registerGlobalRateLimit(app, parseGlobalRateLimit(getEnvironment().GLOBAL_RATE_LIMIT_MAX))
 
   // Per-route ceiling for the probe routes. Inert while they stay allow-listed
   // above — @fastify/rate-limit consults `allowList` before it ever reads
@@ -270,17 +277,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   await registerGraphQL(app, options.graphqlUi)
   await registerWebSocket(app)
 
-  // Global error handler: catches unhandled errors, ensuring database pool exhaustion
-  // is diagnosed with distinct logging and metric incrementation rather than a generic 500.
+  // Global error handler: database pool exhaustion and Postgres query timeouts
+  // become a distinct 503 with its own code (see databaseErrorReply) rather
+  // than a generic 500.
   app.setErrorHandler((error, req, reply) => {
-    if (isPoolExhaustionError(error)) {
-      recordPoolExhaustion(error, `http:${req.method}:${req.url}`)
-      return reply.status(503).send({
-        error: 'Service Unavailable',
-        message: 'Database connection pool exhausted. Please retry shortly.',
-        code: 'DB_POOL_EXHAUSTED',
-      })
-    }
+    const dbReply = databaseErrorReply(error, `http:${req.method}:${req.url}`)
+    if (dbReply) return reply.status(dbReply.statusCode).send(dbReply.body)
     req.log.error(error)
     return reply.send(error)
   })

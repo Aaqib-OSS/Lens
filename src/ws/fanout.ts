@@ -6,6 +6,7 @@ import { Gauge, Counter } from 'prom-client'
 import { register } from '../metrics'
 import { createLogger } from '../logger'
 import { resolveBackpressureLimits, CLOSE_CODE_SLOW_CONSUMER } from './backpressure'
+import { getEnvironmentValue, type EnvironmentKey } from '../environment'
 
 const log = createLogger('ws:fanout')
 
@@ -69,8 +70,8 @@ interface RedisPriceEnvelope extends PricePublishedEvent {
   sourceInstanceId?: string
 }
 
-function envInt(name: string, fallback: number): number {
-  const raw = Number(process.env[name])
+function envInt(name: EnvironmentKey, fallback: number): number {
+  const raw = Number(getEnvironmentValue(name))
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : fallback
 }
 
@@ -134,7 +135,7 @@ export interface FanOutClient {
 interface InternalClient {
   id: string
   socket: FanOutClient
-  pairKey: string
+  pairKeys: Set<string>
   network: NetworkName
   lastSent: number
   pendingUpdate: string | null
@@ -212,16 +213,68 @@ class FanOutManager {
     }
   }
 
+  private metricLabelsOf(client: InternalClient): Set<string> {
+    const labels = new Set<string>()
+    for (const pairKey of client.pairKeys) {
+      const label = pairMetricLabel(pairKey)
+      if (label) labels.add(label)
+    }
+    return labels
+  }
+
+  private addPairToClient(client: InternalClient, pairKey: string): void {
+    if (client.pairKeys.has(pairKey)) return
+    const before = this.metricLabelsOf(client)
+    client.pairKeys.add(pairKey)
+    let clients = this.pairClients.get(pairKey)
+    if (!clients) {
+      clients = new Set()
+      this.pairClients.set(pairKey, clients)
+    }
+    clients.add(client.id)
+    for (const label of this.metricLabelsOf(client)) {
+      if (!before.has(label)) ws_clients_total.labels(label).inc()
+    }
+  }
+
+  private removePairFromClient(client: InternalClient, pairKey: string): void {
+    if (!client.pairKeys.has(pairKey)) return
+    const before = this.metricLabelsOf(client)
+    client.pairKeys.delete(pairKey)
+    const clients = this.pairClients.get(pairKey)
+    if (clients) {
+      clients.delete(client.id)
+      if (clients.size === 0) {
+        this.pairClients.delete(pairKey)
+      }
+    }
+    const after = this.metricLabelsOf(client)
+    for (const label of before) {
+      if (!after.has(label)) ws_clients_total.labels(label).dec()
+    }
+  }
+
   /**
-   * Register a new client for a given pair and network. Omitting the network
-   * means the active one, matching `/ws`'s default when the client asks for none.
+   * Register a new client for one pair, several pairs, or `'*'` (all pairs) on
+   * a network. Omitting the network means the active one, matching `/ws`'s
+   * default when the client asks for none.
    */
-  register(pairKey: string, socket: FanOutClient, network: NetworkName = activeNetwork): () => void {
+  register(
+    pairKey: string | string[],
+    socket: FanOutClient,
+    network: NetworkName = activeNetwork
+  ): () => void {
     const id = socket.id
+    const requested = Array.isArray(pairKey) ? pairKey : [pairKey]
+    const keys = requested.length === 0
+      ? ['*']
+      : [...new Set(requested.filter(key => typeof key === 'string' && key.length > 0))]
+    const selected = keys.length === 0 || keys.includes('*') ? ['*'] : keys
+
     const client: InternalClient = {
       id,
       socket,
-      pairKey,
+      pairKeys: new Set(),
       network,
       lastSent: 0,
       pendingUpdate: null,
@@ -232,19 +285,37 @@ class FanOutManager {
 
     this.isDestroyed = false
     this.clients.set(id, client)
-    let clients = this.pairClients.get(pairKey)
-    if (!clients) {
-      clients = new Set()
-      this.pairClients.set(pairKey, clients)
-    }
-    clients.add(id)
-
-    const metricPair = pairMetricLabel(pairKey)
-    if (metricPair) ws_clients_total.labels(metricPair).inc()
+    for (const key of selected) this.addPairToClient(client, key)
     ws_clients_total.labels('*').inc()
 
     // Return unsubscribe function
     return () => this.unregister(id)
+  }
+
+  /** Add a pair to a registered client, leaving wildcard mode on first use. */
+  subscribe(id: string, pairKey: string): boolean {
+    const client = this.clients.get(id)
+    if (!client || client.destroyed) return false
+    if (!pairKey || pairKey === '*') return false
+    if (client.pairKeys.has('*')) this.removePairFromClient(client, '*')
+    this.addPairToClient(client, pairKey)
+    return true
+  }
+
+  /** Remove one pair from a registered client. Idempotent. */
+  unsubscribe(id: string, pairKey: string): boolean {
+    const client = this.clients.get(id)
+    if (!client || client.destroyed) return false
+    if (!pairKey || pairKey === '*') return false
+    this.removePairFromClient(client, pairKey)
+    return true
+  }
+
+  /** Current subscription set: `['*']` for a wildcard client, else sorted pairs. */
+  getClientPairs(id: string): string[] {
+    const client = this.clients.get(id)
+    if (!client) return []
+    return client.pairKeys.has('*') ? ['*'] : [...client.pairKeys].sort()
   }
 
   unregister(id: string): void {
@@ -258,16 +329,9 @@ class FanOutManager {
     client.pendingUpdate = null
 
     this.clients.delete(id)
-    const clients = this.pairClients.get(client.pairKey)
-    if (clients) {
-      clients.delete(id)
-      if (clients.size === 0) {
-        this.pairClients.delete(client.pairKey)
-      }
+    for (const pairKey of [...client.pairKeys]) {
+      this.removePairFromClient(client, pairKey)
     }
-
-    const metricPair = pairMetricLabel(client.pairKey)
-    if (metricPair) ws_clients_total.labels(metricPair).dec()
     ws_clients_total.labels('*').dec()
   }
 
@@ -474,14 +538,15 @@ class FanOutManager {
   private dropSlowClient(client: InternalClient, reason: string, bufferedBytes: number): void {
     if (client.pendingUpdate !== null) this.countDroppedUpdate(client)
 
-    const metricPair = pairMetricLabel(client.pairKey)
-    if (metricPair) ws_clients_dropped_total.labels(metricPair).inc()
+    for (const label of this.metricLabelsOf(client)) {
+      ws_clients_dropped_total.labels(label).inc()
+    }
     ws_clients_dropped_total.labels('*').inc()
 
     log.warn(
       {
         clientId: client.id,
-        pair: client.pairKey,
+        pair: client.pairKeys.has('*') ? '*' : [...client.pairKeys].join(','),
         reason,
         bufferedBytes,
         congestedMs: client.congestedSince === null ? 0 : Date.now() - client.congestedSince,
@@ -498,8 +563,9 @@ class FanOutManager {
   }
 
   private countDroppedUpdate(client: InternalClient): void {
-    const metricPair = pairMetricLabel(client.pairKey)
-    if (metricPair) ws_messages_dropped_total.labels(metricPair).inc()
+    for (const label of this.metricLabelsOf(client)) {
+      ws_messages_dropped_total.labels(label).inc()
+    }
     ws_messages_dropped_total.labels('*').inc()
   }
 
@@ -513,8 +579,9 @@ class FanOutManager {
         this.unregister(client.id)
         return
       }
-      const metricPair = pairMetricLabel(client.pairKey)
-      if (metricPair) ws_messages_sent_total.labels(metricPair).inc()
+      for (const label of this.metricLabelsOf(client)) {
+        ws_messages_sent_total.labels(label).inc()
+      }
       ws_messages_sent_total.labels('*').inc()
     }
 

@@ -11,9 +11,12 @@ import {
   ADMIN_CREDENTIAL_PREFIX,
 } from './auth'
 import { logAuditEvent, getAuditLogs } from './audit'
+import { defaultKeyExpiry } from './keyLifetime'
 import { copyUsageHistory } from '../x402/metering'
 
 import { apiError } from '../errors'
+import { getEnvironment } from '../environment'
+
 /** Generates a new opaque API key with a recognizable `lens_` prefix. */
 export function generateApiKey(): string {
   return `lens_${randomBytes(24).toString('hex')}`
@@ -22,17 +25,6 @@ export function generateApiKey(): string {
 /** Generates a new named admin credential with a recognizable `admin_` prefix. */
 export function generateAdminCredential(): string {
   return `${ADMIN_CREDENTIAL_PREFIX}${randomBytes(24).toString('hex')}`
-}
-
-/**
- * Default expiry for a newly minted API key, from API_KEY_DEFAULT_LIFETIME_DAYS
- * (default 365). A value of 0 — or anything that is not a positive number — means keys
- * do not expire unless the caller asks for it.
- */
-function getDefaultExpiration(now: Date = new Date()): Date | null {
-  const lifetimeDays = parseInt(process.env.API_KEY_DEFAULT_LIFETIME_DAYS ?? '365', 10)
-  if (!Number.isFinite(lifetimeDays) || lifetimeDays <= 0) return null
-  return new Date(now.getTime() + lifetimeDays * 24 * 60 * 60 * 1000)
 }
 
 interface CreateAdminCredentialBody {
@@ -191,8 +183,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         return reply.status(400).send(formatValidationError(parsed.error))
       }
       const { label, expiresAt, ratePerMin, ratePerDay, monthlyQuotaCents, dailyQuotaCents, overagePolicy, scopes } = parsed.data
-      // An explicit expiresAt wins; otherwise the configured default lifetime applies.
-      const expiration = expiresAt === undefined ? getDefaultExpiration() : new Date(expiresAt)
+      const expiration = expiresAt === undefined ? defaultKeyExpiry() : new Date(expiresAt)
 
       // Generate the key, store only its hash, and return the plaintext once.
       const plaintext = generateApiKey()
@@ -358,7 +349,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         return reply.status(400).send(apiError('invalid_parameter', 'Cannot rotate a revoked API key'))
       }
 
-      const defaultOverlap = parseInt(process.env.KEY_ROTATION_OVERLAP_HOURS ?? '24', 10) || 24
+      const defaultOverlap = parseInt(getEnvironment().KEY_ROTATION_OVERLAP_HOURS ?? '24', 10) || 24
       const overlapHours =
         req.body?.overlapHours !== undefined &&
         Number.isFinite(req.body.overlapHours) &&
@@ -367,6 +358,10 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           : defaultOverlap
 
       const overlapEndsAt = new Date(Date.now() + overlapHours * 3600 * 1000)
+
+      // Read before the old key is touched: a bad setting throws here, and must
+      // not leave the old key with an end date and no replacement.
+      const replacementExpiry = defaultKeyExpiry()
 
       // Set bounded expiration on old key so it automatically stops working when overlap ends
       await prisma.apiKey.update({
@@ -397,6 +392,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           // a key which cannot do what the old one did.
           scopes: oldKey.scopes ?? [],
           createdByAdminId: admin.id,
+          ...(replacementExpiry ? { expiresAt: replacementExpiry } : {}),
         },
       })
 
@@ -415,6 +411,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         id: newKey.id,
         key: plaintext,
         label: newKey.label,
+        expiresAt: newKey.expiresAt,
         oldKeyId: oldKey.id,
         overlapEndsAt: overlapEndsAt.toISOString(),
         overlapHours,
@@ -434,6 +431,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     async (req: FastifyRequest<{ Body: CreateAdminCredentialBody }>, reply: FastifyReply) => {
       const auth = await authenticateAdmin(req)
       if (!auth.ok) return sendAdminAuthFailure(reply, auth.reason)
+      const admin = auth.admin
 
       const name = req.body?.name
       if (typeof name !== 'string' || name.trim().length === 0) {
@@ -453,6 +451,14 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         }
         throw err
       }
+
+      await logAuditEvent('admin_credential_created', {
+        targetKeyId: record.id,
+        adminId: admin.id,
+        adminName: admin.name,
+        req,
+        details: { name: record.name },
+      })
 
       return reply.status(201).send({
         id: record.id,
@@ -483,6 +489,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
       const auth = await authenticateAdmin(req)
       if (!auth.ok) return sendAdminAuthFailure(reply, auth.reason)
+      const admin = auth.admin
 
       const { id } = req.params
       const existing = await prisma.adminCredential.findUnique({ where: { id } })
@@ -494,6 +501,15 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       }
 
       await prisma.adminCredential.update({ where: { id }, data: { revokedAt: new Date() } })
+
+      await logAuditEvent('admin_credential_revoked', {
+        targetKeyId: id,
+        adminId: admin.id,
+        adminName: admin.name,
+        req,
+        ...(existing.name ? { details: { name: existing.name } } : {}),
+      })
+
       return reply.status(200).send({ id, revoked: true })
     },
   )

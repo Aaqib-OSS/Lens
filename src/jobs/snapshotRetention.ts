@@ -1,10 +1,15 @@
 import { Queue, Worker } from 'bullmq'
-import { pgPool } from '../db'
+import { DEFAULT_JOB_OPTIONS } from './jobOptions'
+// Retention is deliberate long work: longRunningDb runs each statement with
+// DB_LONG_RUNNING_STATEMENT_TIMEOUT_MS (default: no limit) instead of the
+// pool-wide DB_STATEMENT_TIMEOUT_MS that guards request traffic.
+import { longRunningDb } from '../db'
 import { activeNetwork, type NetworkName } from '../config'
 import { getEnabledNetworks } from '../network/enabledNetworks'
 import { createLogger } from '../logger'
 import { runJob, recordJobRowsDeleted } from './jobMetrics'
 import { scheduleRetentionJob } from './scheduleRetentionJob'
+import { getEnvironment } from '../environment'
 
 const log = createLogger('job:snapshot-retention')
 
@@ -13,7 +18,7 @@ const QUEUE_NAME = `${activeNetwork}:snapshot-retention`
 /** Snapshots older than this many days are pruned by the retention job. */
 export const SNAPSHOT_RETENTION_DAYS = 30
 /** Maximum rows removed by one database statement during a retention run. */
-export const SNAPSHOT_PRUNE_BATCH_SIZE = Number(process.env.SNAPSHOT_PRUNE_BATCH_SIZE ?? 1_000)
+export const SNAPSHOT_PRUNE_BATCH_SIZE = Number(getEnvironment().SNAPSHOT_PRUNE_BATCH_SIZE ?? 1_000)
 
 export interface SnapshotPruneProgress {
   network: NetworkName
@@ -23,18 +28,17 @@ export interface SnapshotPruneProgress {
 }
 
 function redisConnection() {
-  const url = process.env.REDIS_URL
+  const url = getEnvironment().REDIS_URL
   if (url) return { url }
   return { host: 'localhost', port: 6379 }
 }
 
 export function createSnapshotRetentionQueue() {
-  // One attempt, pinned: BullMQ's default is already 1, but a failed hourly
-  // run must be stored as failed, not retried forever — the next repeat
-  // fires on schedule. See src/jobs/jobMetrics.ts.
+  // DEFAULT_JOB_OPTIONS: one pinned attempt, and finished jobs
+  // trimmed to a bounded recent count (#695). See ./jobOptions.ts.
   return new Queue(QUEUE_NAME, {
     connection: redisConnection(),
-    defaultJobOptions: { attempts: 1 },
+    defaultJobOptions: DEFAULT_JOB_OPTIONS,
   })
 }
 
@@ -62,7 +66,7 @@ export async function pruneOldSnapshots(
   let batchNumber = 0
 
   while (true) {
-    const result = await pgPool.query(
+    const result = await longRunningDb.query(
       `WITH batch AS (
          SELECT ctid
          FROM price_snapshots
@@ -99,9 +103,28 @@ export async function pruneOldSnapshots(
  * Prunes every network in `getEnabledNetworks()` and returns the pruned row
  * count per network. A failure on one network does not stop the others from
  * being pruned; the failures are rethrown together once all have been tried.
+ *
+ * Single-flight: the boot pass and the first scheduled run overlap by design
+ * (the queue is asked for an immediate job), and a prune after an outage can
+ * take minutes. A second caller joins the run already in progress instead of
+ * starting another drain over the same table. Once it settles, the next call
+ * starts fresh.
  */
-export async function pruneAllNetworks(
+let pruneInFlight: Promise<Partial<Record<NetworkName, number>>> | null = null
+
+export function pruneAllNetworks(
   retentionDays: number = SNAPSHOT_RETENTION_DAYS
+): Promise<Partial<Record<NetworkName, number>>> {
+  if (pruneInFlight) return pruneInFlight
+
+  pruneInFlight = pruneAllNetworksOnce(retentionDays).finally(() => {
+    pruneInFlight = null
+  })
+  return pruneInFlight
+}
+
+async function pruneAllNetworksOnce(
+  retentionDays: number
 ): Promise<Partial<Record<NetworkName, number>>> {
   const counts: Partial<Record<NetworkName, number>> = {}
   const errors: Error[] = []

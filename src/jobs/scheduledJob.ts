@@ -1,12 +1,15 @@
 import { Queue, Worker } from 'bullmq'
+import { DEFAULT_JOB_OPTIONS } from './jobOptions'
 import { createLogger } from '../logger'
+import { getEnvironment } from '../environment'
 
 /**
  * A recurring background job, described once and started with
  * `startScheduledJob()`.
  *
  * Each retention job used to carry its own copy of the same scaffolding: a
- * Redis connection helper, a Queue with one pinned attempt, a Worker with
+ * Redis connection helper, a Queue with the shared DEFAULT_JOB_OPTIONS
+ * (one pinned attempt, bounded finished-job retention), a Worker with
  * concurrency 1, an hourly repeat plus a run on boot, and in src/index.ts a
  * try/catch that falls back to an in-process `setInterval` when Redis is away.
  * This is that scaffolding in one place, so a new job only has to say what it
@@ -43,7 +46,7 @@ export interface ScheduledJobHandle {
 
 /** BullMQ connection options: `REDIS_URL` when set, a local Redis otherwise. */
 export function redisConnection(): { url: string } | { host: string; port: number } {
-  const url = process.env.REDIS_URL
+  const url = getEnvironment().REDIS_URL
   if (url) return { url }
   return { host: 'localhost', port: 6379 }
 }
@@ -62,11 +65,11 @@ export async function startScheduledJob(job: ScheduledJobDefinition): Promise<Sc
   let worker: Worker | undefined
 
   try {
-    // One attempt, pinned: a failed run is stored as failed, not retried
-    // forever; the next repeat fires on schedule.
+    // DEFAULT_JOB_OPTIONS: one pinned attempt, and finished jobs
+    // trimmed to a bounded recent count (#695). See ./jobOptions.ts.
     queue = new Queue(job.queueName, {
       connection: redisConnection(),
-      defaultJobOptions: { attempts: 1 },
+      defaultJobOptions: DEFAULT_JOB_OPTIONS,
     })
     worker = new Worker(
       job.queueName,

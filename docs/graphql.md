@@ -17,6 +17,8 @@ Lens exposes a high-performance GraphQL API alongside its REST interface, powere
    - [`listPairs`](#4-listpairs)
    - [`screener`](#5-screener)
    - [`volumes` and `spreads`](#6-volumes-and-spreads)
+   - [`depth`, `impact` and `book`](#7-depth-impact-and-book)
+   - [`tvl` and `tvlHistory`](#8-tvl-and-tvlhistory)
 6. [Live Price Subscriptions (`graphql-transport-ws`)](#live-price-subscriptions-graphql-transport-ws)
    - [Protocol Handshake Walkthrough](#protocol-handshake-walkthrough)
    - [Network Filtering Semantics](#network-filtering-semantics)
@@ -54,6 +56,11 @@ GraphQL operations on Lens enforce the same fine-grained per-route scopes requir
 | `screener` | `Query` | `read:prices` | `GET /screener` |
 | `volumes` | `Query` | `read:prices` | `GET /volumes/:asset` |
 | `spreads` | `Query` | `read:prices` | `GET /spreads/:asset` |
+| `depth` | `Query` | `read:prices` | `GET /price/:assetA/:assetB/depth` |
+| `impact` | `Query` | `read:prices` | `GET /impact/:assetA/:assetB` |
+| `book` | `Query` | `read:prices` | `GET /book/:assetA/:assetB` |
+| `tvl` | `Query` | `read:prices` | `GET /tvl` |
+| `tvlHistory` | `Query` | `read:prices` | `GET /tvl?history=true` |
 | `priceUpdated` | `Subscription` | `subscribe` | WebSocket `/ws/prices` |
 
 ### Multi-Field Queries & Scope Union
@@ -118,7 +125,30 @@ Pure `__schema` and `__type` operations are exempt to preserve GraphiQL's
 standard introspection query. This exemption is deliberately root-scoped: a
 mixed operation still has every application-field path measured, so adding an
 introspection field cannot bypass the limit. Revisit the default when adding a
-legitimate application relationship deeper than three fields.
+legitimate application relationship deeper than three fields. The trade-cost
+queries (`depth`, `impact`, `book`) are shaped to stay within it: the book's
+per-venue provenance is flattened onto `OrderBook` rather than nested one level
+deeper.
+
+### Costly-field (alias) limit
+
+Depth is not cost. Aliases let one document name the same field many times
+without adding depth, so a query such as `a: book(...) b: book(...) ...` could
+otherwise trigger hundreds of Horizon and Postgres round-trips in one request.
+A document may select at most **5** of the costly fields (`depth`, `impact`,
+`book`, `tvl`, `tvlHistory`) in total, counting aliases and fields reached through inline
+fragments and fragment spreads. A larger document is rejected before any
+resolver runs:
+
+```json
+{
+  "errors": [
+    {
+      "message": "Query selects 6 expensive fields (depth, impact, book, tvl, tvlHistory), which exceeds the maximum of 5 per request. Split it into several requests."
+    }
+  ]
+}
+```
 
 ---
 
@@ -138,6 +168,11 @@ type Query {
   screener(filters: ScreenerFilters, sortBy: String = "volume", order: ScreenerSortOrder = DESC, cursor: String, limit: Int = 20): ScreenerPage!
   volumes(asset: String!, window: String, network: String): VolumeReport!
   spreads(asset: String!, window: String, network: String): SpreadReport!
+  depth(assetA: String!, assetB: String!, amount: Float! = 1000, network: String): DepthResult!
+  impact(assetA: String!, assetB: String!, thresholds: [Float!], liquidityFraction: Float = 0.5, network: String): ImpactResult!
+  book(assetA: String!, assetB: String!, depth: Float = 0.1, step: Float = 0.01, network: String): OrderBook!
+  tvl(network: String): TvlResponse
+  tvlHistory(network: String, windowHours: Int): TvlHistoryResponse
 }
 
 type Subscription {
@@ -156,7 +191,7 @@ Composite pricing metrics aggregated across SDEX and AMM venues.
 |---|---|---|
 | `assetA` | `String!` | First asset symbol or asset ID (`XLM` or `CODE:ISSUER`). |
 | `assetB` | `String!` | Second asset symbol or asset ID. |
-| `pairKey` | `String!` | Canonical alphabetically-sorted pair key (e.g. `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPRE34K4KZVN/XLM`). |
+| `pairKey` | `String!` | Canonical alphabetically-sorted pair key (e.g. `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN/XLM`). |
 | `price` | `Float!` | Volume-weighted aggregated price across all active venues. |
 | `sdexPrice` | `Float!` | Mid-market price derived strictly from the SDEX order book. |
 | `ammPrice` | `Float!` | Spot price derived from AMM liquidity pool reserve ratios. |
@@ -173,6 +208,7 @@ Composite pricing metrics aggregated across SDEX and AMM venues.
 | `sources` | `Int!` | Count of active venues contributing to the calculation. |
 | `confidence` | `String!` | Qualitative confidence indicator (e.g. `"HIGH"`, `"MEDIUM"`, `"LOW"`). |
 | `lastTradeAgeSeconds` | `Int` | Seconds elapsed since the most recent ingested trade. |
+| `excludedVenues` | `[String!]!` | On-chain venues left out because their last read failed. Empty when every venue answered. |
 
 #### `RouteInfo`
 Routing analysis determining optimal swap execution.
@@ -208,16 +244,61 @@ Payload delivered on every real-time subscription event.
 
 | Field | Type | Description |
 |---|---|---|
-| `pair` | `String!` | Canonical pair key (e.g. `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPRE34K4KZVN/XLM` or `XLM/USDC`). |
+| `pair` | `String!` | Canonical pair key (e.g. `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN/XLM` or `XLM/USDC`). |
 | `price` | `Float!` | Latest recorded trade or reserve spot price. |
 | `ts` | `String!` | ISO-8601 timestamp of trade execution or ingestion. |
 | `network` | `String!` | Network of origin: `"testnet"` or `"mainnet"`. |
+
+#### `TvlResponse`
+Current total value locked, matching REST `GET /tvl`. All monetary figures are
+`String`, not `Float` — see [Monetary representation](#monetary-representation).
+
+| Field | Type | Description |
+|---|---|---|
+| `network` | `String!` | Network answered: `"testnet"` or `"mainnet"`. |
+| `totalTvlUsd` | `String!` | Sum of every priced pool's USD TVL, rounded like REST. |
+| `pricedPoolsCount` | `Int!` | Pools with both sides priced. |
+| `unpricedPoolsCount` | `Int!` | Pools excluded from the total because at least one side has no USD price. |
+| `venues` | `[TvlVenue!]!` | REST's `venues` map as a list, keyed by the `venue` field. |
+| `byAsset` | `[TvlAsset!]!` | REST's `byAsset` map as a list, keyed by the normalized `asset` field. |
+| `pools` | `[TvlPool!]!` | Per-pool breakdown, including unpriced pools. |
+| `computedAt` | `String!` | ISO-8601 timestamp of this computation. |
+
+`TvlVenue` fields: `venue`, `tvlUsd`, `poolCount`, `pricedPoolCount`,
+`unpricedPoolCount`.
+
+`TvlAsset` fields: `asset`, `amount` (own units), `priceUsd` (nullable),
+`priceSource` (nullable), `tvlUsd` (nullable), `priced`.
+
+`TvlPool` fields: `poolId`, `venue`, `pairKey`, `assetA`, `assetB`, `reserveA`,
+`reserveB`, `priced`, `tvlUsd` (nullable), and the flattened price sources
+`assetAPrice`, `assetAPriceSource`, `assetAPriceTimestamp`, `assetBPrice`,
+`assetBPriceSource`, `assetBPriceTimestamp`. REST's
+`valuationSources.assetA`/`assetB` are flattened so one selection stays
+within the default query-depth limit. An unpriced pool has `priced: false`
+and `tvlUsd: null`; it is never reported as zero.
+
+#### `TvlHistoryResponse`
+Hourly TVL history, matching REST `GET /tvl?history=true`. `tvlUsd` on each
+point is a `String`.
+
+| Field | Type | Description |
+|---|---|---|
+| `network` | `String!` | Network answered. |
+| `window` | `String!` | Window covered, e.g. `"24h"`. |
+| `interval` | `String!` | Bucket interval, `"60m"`. |
+| `points` | `[TvlHistoryPoint!]!` | Oldest first. |
+
+`TvlHistoryPoint` fields: `bucket` (ISO-8601), `tvlUsd`, `pricedPoolsCount`,
+`unpricedPoolsCount`.
 
 ---
 
 ## Queries & Runnable Examples
 
-All examples below can be executed directly against a running Lens instance. Canonical asset representations use standard Stellar format: native lumens as `XLM` or `native`, and issued assets as `CODE:ISSUER` (for example, Circle USDC on Stellar mainnet: `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPRR34K4KZVN`)`.
+All examples below can be executed directly against a running Lens instance. Canonical asset representations use standard Stellar format: native lumens as `XLM` or `native`, and issued assets as `CODE:ISSUER` (for example, Circle USDC on Stellar mainnet: `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN`).
+
+That address is the **mainnet** USDC issuer, and the examples use it. To run them as written, the server must run with `STELLAR_NETWORK=mainnet` and must watch the XLM and USDC pair, which is in the default mainnet pairs. On another network, or without that pair, the same query answers with a "not tracked" error; put in an asset your server watches.
 
 ### 1. `getPrice`
 
@@ -245,17 +326,17 @@ query GetAssetPrice($assetA: String!, $assetB: String!) {
 ```
 
 #### Runnable `curl` Command
-[```bash
+```bash
 curl -s -X POST http://localhost:3002/graphql \
   -H "Content-Type: application/json" \
   -d '{
     "query": "query GetAssetPrice($assetA: String!, $assetB: String!) { getPrice(assetA: $assetA, assetB: $assetB) { assetA assetB pairKey price sdexPrice ammPrice bestRoute volume24h vwap1h vwap24h priceChange24h lastUpdated confidence } }",
     "variables": {
       "assetA": "XLM",
-      "assetB": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPPRE34K4KZVN"
+      "assetB": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"
     }
   }'
-```]
+```
 
 #### Example Response
 ```json
@@ -263,8 +344,8 @@ curl -s -X POST http://localhost:3002/graphql \
   "data": {
     "getPrice": {
       "assetA": "XLM",
-      "assetB": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPPRE34K4KZVN",
-      "pairKey": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPRE34K4KZVN/XLM",
+      "assetB": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+      "pairKey": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN/XLM",
       "price": 0.1245,
       "sdexPrice": 0.1244,
       "ammPrice": 0.1246,
@@ -301,18 +382,18 @@ query GetBestExecutionRoute($assetA: String!, $assetB: String!, $amount: Float!)
 ```
 
 #### Runnable `curl` Command
-[```bash
+```bash
 curl -s -X POST http://localhost:3002/graphql \
   -H "Content-Type: application/json" \
   -d '{
     "query": "query GetBestExecutionRoute($assetA: String!, $assetB: String!, $amount: Float!) { getBestRoute(assetA: $assetA, assetB: $assetB, amount: $amount) { route sdexPrice ammPrice estimatedOutput slippagePct recommendation } }",
     "variables": {
       "assetA": "XLM",
-      "assetB": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPRR34K4KZVN",
+      "assetB": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
       "amount": 10000.0
     }
   }'
-```]
+```
 
 #### Example Response
 ```json
@@ -358,21 +439,21 @@ query GetPairHistory($assetA: String!, $assetB: String!, $window: String!, $from
 ```
 
 #### Runnable `curl` Command
-[```bash
+```bash
 curl -s -X POST http://localhost:3002/graphql \
   -H "Content-Type: application/json" \
   -d '{
     "query": "query GetPairHistory($assetA: String!, $assetB: String!, $window: String!, $from: String, $to: String, $limit: Int) { getPriceHistory(assetA: $assetA, assetB: $assetB, window: $window, from: $from, to: $to, limit: $limit) { bucket window vwap sdexVwap ammVwap volume tradeCount open close high low } }",
     "variables": {
       "assetA": "XLM",
-      "assetB": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPRE34K4KZVN",
+      "assetB": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
       "window": "1h",
       "from": "2026-10-16T00:00:00.000Z",
       "to": "2026-10-17T00:00:00.000Z",
       "limit": 5
     }
   }'
-```]
+```
 
 #### Example Response
 ```json
@@ -411,21 +492,20 @@ query {
 ```
 
 #### Runnable `curl` Command
-[```bash
+```bash
 curl -s -X POST http://localhost:3002/graphql \
   -H "Content-Type: application/json" \
   -d '{
     "query": "query { listPairs }"
   }'
-```]
+```
 
 #### Example Response
 ```json
 {
   "data": {
     "listPairs": [
-      "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPRE34K4KZVN/XLM",
-      "AQU:XLM:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPRE34K4KZVN"
+      "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN/XLM"
     ]
   }
 }
@@ -477,7 +557,7 @@ query ScreenPairs($filters: ScreenerFilters, $sortBy: String, $limit: Int) {
 ```
 
 #### Runnable `curl` Command
-[```bash
+```bash
 curl -s -X POST http://localhost:3002/graphql \
   -H "Content-Type: application/json" \
   -d '{
@@ -488,7 +568,7 @@ curl -s -X POST http://localhost:3002/graphql \
       "limit": 5
     }
   }'
-```]
+```
 
 #### Example Response
 ```json
@@ -578,6 +658,263 @@ curl -s -X POST http://localhost:3002/graphql \
 
 ---
 
+### 7. `depth`, `impact` and `book`
+
+GraphQL counterparts of the three REST routes that answer what a trade of a
+given size would cost. Each resolver calls the REST route's own implementation
+(`getDepth` and `getImpact` in `src/pricing/depth.ts`, `computeBook` in
+`src/routes/book.ts`), so the figures cannot drift between the two surfaces.
+
+| Argument | `depth` | `impact` | `book` |
+|---|---|---|---|
+| `assetA`, `assetB` | required | required | required |
+| `amount` | base-asset size, default `1000`, must be > 0 | — | — |
+| `thresholds` | — | slippage percentages, default `[1, 5, 10]`, all > 0 | — |
+| `liquidityFraction` | — | share of the reserve the ladder may use, default `0.5`, in `(0, 1]` | — |
+| `depth`, `step` | — | — | price distance from spot (`0`–`0.5`, default `0.1`) and reserve fraction per synthetic rung (`0.001`–`0.1`, default `0.01`) |
+| `network` | `testnet` / `mainnet`, defaults to the active network | same | same |
+
+#### `depth`
+
+Prices a swap of `amount` against the pair's deepest AMM pool, returning the
+mid, execution price, slippage, the levels around the mid and the pool the price
+came from.
+
+An unpriceable pair is **not** an error and is **not** zeroed. It resolves with
+`status: "unavailable"`, a human-readable `reason`, the pools that were excluded
+with their reasons, and `null` for every numeric field — the two arms of the
+REST `DepthOutcome` union:
+
+```graphql
+query TradeCost($amount: Float!) {
+  priced: depth(assetA: "XLM", assetB: "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN", amount: $amount) {
+    status reason
+    spotPrice executionPrice slippagePct
+    pool { poolId feeBp reservesObservedAt }
+    excludedPools { poolId reason }
+  }
+}
+```
+
+```json
+{
+  "data": {
+    "priced": {
+      "status": "unavailable",
+      "reason": "no AMM pool snapshots for this pair on this network",
+      "spotPrice": null,
+      "executionPrice": null,
+      "slippagePct": null,
+      "pool": null,
+      "excludedPools": []
+    }
+  }
+}
+```
+
+A non-positive `amount` fails with `INVALID_INPUT`; a pair this network does not
+watch fails with `PAIR_NOT_FOUND`; a network other than `testnet` or `mainnet`
+fails with `INVALID_INPUT`. These are the same refusals REST gives with 400 and
+404. One difference in transport only: REST answers an unavailable depth with
+HTTP 503, whereas GraphQL returns the same body with `status: "unavailable"`.
+
+#### `impact`
+
+Returns the price-impact ladder (sizes 100, 1,000, 10,000 and the pool's usable
+liquidity, capped by `liquidityFraction`) and the size at which each slippage
+threshold is crossed.
+
+```graphql
+{
+  impact(assetA: "XLM", assetB: "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN", thresholds: [1, 5]) {
+    status
+    spotPrice
+    availableLiquidity
+    ladder { size output executionPrice slippagePct }
+    thresholds { thresholdPct crossed size }
+  }
+}
+```
+
+A pool too thin to absorb the smallest standard size reports
+`status: "insufficient_liquidity"` with an empty ladder and no crossed
+thresholds, rather than a fabricated point. A pair with no AMM pool fails with
+`PAIR_NOT_FOUND`, which is where REST answers 404 `unknown_pair`.
+
+#### `book`
+
+The SDEX order book merged with synthetic AMM levels, produced by the same
+`computeBook` function the REST route uses. The REST payload's `provenance`
+object is flattened onto `OrderBook` (`sampledAt`, `sampleCount`, `venues`) so
+the query stays within the depth limit.
+
+```graphql
+{
+  book(assetA: "XLM", assetB: "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN", depth: 0.05, step: 0.01) {
+    assetA assetB pairKey network
+    spotPrice spotSource status
+    asks { price size cumulativeSize venues synthetic }
+    bids { price size cumulativeSize venues synthetic }
+    sampleCount
+    venues { venue status sampleCount dataAgeSeconds truncated }
+  }
+}
+```
+
+An empty or unreachable market is reported in `status` (`no_liquidity`,
+`no_levels_in_range`, `partial`, `unavailable`) and in each venue's `status` —
+never as a book of zero-price levels. `depth` outside `[0, 0.5]`, `step` outside
+`[0.001, 0.1]` and an issued asset without its issuer fail with `INVALID_INPUT`
+and the same message REST returns with its 400.
+
+---
+
+### 8. `tvl` and `tvlHistory`
+
+GraphQL counterparts of REST `GET /tvl` and `GET /tvl?history=true`. Both
+resolvers call the REST route's own implementation — `computeCurrentTvl` and
+`computeTvlHistory` in `src/routes/tvl.ts` — so there is no second copy of the
+SQL or the valuation maths.
+
+| Argument | `tvl` | `tvlHistory` |
+|---|---|---|
+| `network` | `testnet` / `mainnet`; defaults to the active network | same |
+| `windowHours` | — | positive integer, default `24`, maximum `720` (30 days) |
+
+An invalid `network`, or a `windowHours` of zero, a negative number, a
+non-integer or more than `720`, fails with `INVALID_INPUT` and an identifying
+`field`. Because the argument is a GraphQL `Int`, a decimal such as `1.5` is
+rejected by the scalar before the resolver runs; the shared validator rejects
+non-integers with `INVALID_INPUT` when it is reached directly.
+
+#### Monetary representation
+
+Every monetary field — `totalTvlUsd`, venue and asset `tvlUsd`, `amount`, pool
+reserves and asset prices — is a GraphQL **`String`**, not `Float`. A GraphQL
+`Float` is an IEEE-754 double, the same precision ceiling as issue #371; using
+`String` means the GraphQL edge does not narrow the value a second time.
+
+Precision implications:
+
+- REST already rounds pool and venue USD TVL to 2 decimal places and asset
+  amounts / reserves to 7 decimal places. The string carries exactly the value
+  REST computed, with no additional rounding or float cast in the resolver.
+- The string is the shortest representation of that value: a whole-dollar
+  figure can be `"2000"`, not `"2000.00"`. Parse it as a decimal on the client
+  (for example `BigDecimal`), not as a binary float.
+- An unpriced pool/asset has `tvlUsd: null`, never `"0"`. A venue with only
+  unpriced pools reports `tvlUsd: "0"` for the venue total and a non-zero
+  `unpricedPoolCount`.
+
+#### Example: current TVL
+
+```graphql
+query CurrentTvl($network: String) {
+  tvl(network: $network) {
+    network
+    totalTvlUsd
+    pricedPoolsCount
+    unpricedPoolsCount
+    venues { venue tvlUsd poolCount pricedPoolCount unpricedPoolCount }
+    byAsset { asset amount priceUsd priceSource tvlUsd priced }
+    pools {
+      poolId
+      venue
+      pairKey
+      assetA
+      assetB
+      reserveA
+      reserveB
+      priced
+      tvlUsd
+      assetAPrice
+      assetAPriceSource
+      assetAPriceTimestamp
+      assetBPrice
+      assetBPriceSource
+      assetBPriceTimestamp
+    }
+  }
+}
+```
+
+```bash
+curl -s -X POST http://localhost:3002/graphql \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "query CurrentTvl($network: String) { tvl(network: $network) { network totalTvlUsd pricedPoolsCount unpricedPoolsCount venues { venue tvlUsd } byAsset { asset amount tvlUsd priced } pools { poolId priced tvlUsd } } }",
+    "variables": { "network": "testnet" }
+  }'
+```
+
+```json
+{
+  "data": {
+    "tvl": {
+      "network": "testnet",
+      "totalTvlUsd": "1200.2",
+      "pricedPoolsCount": 1,
+      "unpricedPoolsCount": 1,
+      "venues": [
+        { "venue": "Stellar Classic AMM", "tvlUsd": "1200.2" },
+        { "venue": "Soroswap", "tvlUsd": "0" }
+      ],
+      "byAsset": [
+        { "asset": "XLM", "amount": "2000.7654321", "tvlUsd": "123.46", "priced": true }
+      ],
+      "pools": [
+        { "poolId": "pool-amm-1", "priced": true, "tvlUsd": "1200.2" },
+        { "poolId": "pool-soro", "priced": false, "tvlUsd": null }
+      ]
+    }
+  }
+}
+```
+
+#### Example: TVL history
+
+```graphql
+query TvlHistory($network: String, $windowHours: Int) {
+  tvlHistory(network: $network, windowHours: $windowHours) {
+    network
+    window
+    interval
+    points { bucket tvlUsd pricedPoolsCount unpricedPoolsCount }
+  }
+}
+```
+
+```bash
+curl -s -X POST http://localhost:3002/graphql \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "query TvlHistory($network: String, $windowHours: Int) { tvlHistory(network: $network, windowHours: $windowHours) { network window interval points { bucket tvlUsd pricedPoolsCount unpricedPoolsCount } } }",
+    "variables": { "network": "testnet", "windowHours": 24 }
+  }'
+```
+
+```json
+{
+  "data": {
+    "tvlHistory": {
+      "network": "testnet",
+      "window": "24h",
+      "interval": "60m",
+      "points": [
+        {
+          "bucket": "2026-11-20T11:00:00.000Z",
+          "tvlUsd": "1200.2",
+          "pricedPoolsCount": 1,
+          "unpricedPoolsCount": 1
+        }
+      ]
+    }
+  }
+}
+```
+
+---
+
 ## Live Price Subscriptions (`graphql-transport-ws`)
 
 Live price updates are streamed over WebSocket using the [`graphql-transport-ws`](https://github.com/enisdenjo/graphql-ws) subprotocol. The client must negotiate this subprotocol during the WebSocket handshake.
@@ -617,7 +954,7 @@ ws.on('message', (raw) => {
       type: 'subscribe',
       payload: {
         query: `subscription PriceUpdates($pair: String!) { priceUpdated(pair: $pair) { pair price ts network } }`,
-        variables: { pair: 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPPRE34K4KZVN/XLM' },
+        variables: { pair: 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN/XLM' },
       },
     }));
   } else if (msg.type === 'data') {
@@ -638,7 +975,7 @@ const client = createClient({
 });
 
 const unsubscribe = client.subscribe(
-  { query: `subscription PriceUpdates($pair: String!) { priceUpdated(pair: $pair) { pair price ts network } }`, variables: { pair: 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPPPPRE34K4KZVN/XLM' } },
+  { query: `subscription PriceUpdates($pair: String!) { priceUpdated(pair: $pair) { pair price ts network } }`, variables: { pair: 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN/XLM' } },
   { next: (data) => console.log('price update', data), error: console.error, complete: () => console.log('done') },
 );
 
@@ -655,3 +992,9 @@ const unsubscribe = client.subscribe(
 | Boundary inclusivity | inclusive at both ends | exclusive at the upper (`to`) end |
 | Over-large range rejection | yes | yes (same cap) |
 | `from` after `to` is an error | yes | yes |
+
+| Capability | REST | GraphQL |
+|---|---|---|
+| Trade cost for a size | `GET /price/:assetA/:assetB/depth` | `depth` |
+| Price-impact ladder and thresholds | `GET /impact/:assetA/:assetB` | `impact` |
+| Merged SDEX + AMM order book | `GET /book/:assetA/:assetB` | `book` |

@@ -15,6 +15,7 @@
  */
 import Ajv from 'ajv'
 import type { FastifyInstance, FastifySchema } from 'fastify'
+import { getEnvironment } from '../environment'
 
 /**
  * One dependency probe result, shared by `/ready`.
@@ -151,6 +152,36 @@ export const statusResponseSchema = {
         },
       },
     },
+    /** #219: the last read, the last new row and the failed polls in a row, per venue. */
+    venueHeartbeats: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['venue', 'network', 'lastSuccess', 'lastWrite', 'consecutiveFailures', 'stalenessThresholdMs', 'stale'],
+        additionalProperties: false,
+        properties: {
+          venue: { type: 'string' },
+          network: { type: 'string', enum: ['testnet', 'mainnet'] },
+          lastSuccess: { type: ['string', 'null'] },
+          lastWrite: { type: ['string', 'null'] },
+          consecutiveFailures: { type: 'integer' },
+          stalenessThresholdMs: { type: 'integer' },
+          stale: { type: 'boolean' },
+        },
+      },
+    },
+    schema: {
+      type: ['object', 'null'],
+      required: ['valid', 'coreValid', 'missingTableCount', 'missingColumnCount', 'checkedAt'],
+      additionalProperties: false,
+      properties: {
+        valid: { type: 'boolean' },
+        coreValid: { type: 'boolean' },
+        missingTableCount: { type: 'integer' },
+        missingColumnCount: { type: 'integer' },
+        checkedAt: { type: 'string' },
+      },
+    },
   },
 } as const
 
@@ -223,10 +254,14 @@ export const priceResponseSchema = {
     sources: { type: 'integer' },
     confidence: { type: 'string', enum: ['high', 'medium', 'low', 'unknown'] },
     lastTradeAgeSeconds: { type: ['integer', 'null'] },
+    lastObservationAgeSeconds: { type: ['integer', 'null'] },
     newestInputObservedAt: { type: ['string', 'null'] },
     inputCount: { type: 'integer' },
     stalenessThresholdSeconds: { type: 'integer' },
     stale: { type: 'boolean' },
+    // Always sent. Not in `required`: a payload cached by the previous release
+    // has no such field, and the serializer would answer it with a 500.
+    excludedVenues: { type: 'array', items: { type: 'string' } },
     bestRoute: { type: 'string', enum: ['SDEX', 'AMM', 'SPLIT', 'UNKNOWN'] },
     lastUpdated: { type: 'string' },
   },
@@ -1130,7 +1165,7 @@ export const moversResponseSchema = {
  * Skipped entirely in production so there is no added runtime cost there.
  */
 export function installResponseValidation(app: FastifyInstance): void {
-  if (process.env.NODE_ENV === 'production') return
+  if (getEnvironment().NODE_ENV === 'production') return
 
   const ajv = new Ajv({ allErrors: true, coerceTypes: false, allowUnionTypes: true })
 
@@ -1175,8 +1210,14 @@ export const assetMetadataSchema = {
     name: { type: ['string', 'null'] },
     homeDomain: { type: ['string', 'null'] },
     domain: { type: ['string', 'null'] },
-    decimals: { type: 'integer' },
-    displayDecimals: { type: ['integer', 'null'] },
+    decimals: {
+      type: 'integer',
+      description: 'Actual Stellar asset precision used to scale raw amounts. This is independent of the issuer display preference.',
+    },
+    displayDecimals: {
+      type: ['integer', 'null'],
+      description: 'Issuer wallet display hint from stellar.toml display_decimals; an integer from 0 to 7, or null when missing or invalid.',
+    },
     status: { type: 'string', enum: ['verified', 'unverified'] },
     verified: { type: 'boolean' },
     checkedAt: { type: 'string' },
@@ -1185,24 +1226,26 @@ export const assetMetadataSchema = {
     tomlUrl: { type: ['string', 'null'] },
     verification: {
       type: 'object',
-      required: ['status', 'verified', 'checkedAt', 'tomlUrl'],
+      required: ['status', 'verified', 'checkComplete', 'checkedAt', 'tomlUrl'],
       additionalProperties: false,
       properties: {
         status: { type: 'string', enum: ['verified', 'unverified'] },
         verified: { type: 'boolean' },
+        checkComplete: { type: 'boolean' },
         checkedAt: { type: 'string' },
         tomlUrl: { type: ['string', 'null'] },
       },
     },
     provenance: {
       type: 'object',
-      required: ['source', 'checkedAt', 'tomlUrl', 'verified'],
+      required: ['source', 'checkedAt', 'tomlUrl', 'verified', 'checkComplete'],
       additionalProperties: false,
       properties: {
         source: { type: 'string' },
         checkedAt: { type: 'string' },
         tomlUrl: { type: ['string', 'null'] },
         verified: { type: 'boolean' },
+        checkComplete: { type: 'boolean' },
       },
     },
   },

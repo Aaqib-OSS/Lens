@@ -12,7 +12,8 @@ const mocks = vi.hoisted(() => ({
   },
 }))
 
-vi.mock('../config', () => ({
+vi.mock('../config', async () => ({
+  ...(await vi.importActual<typeof import('../config')>('../config')),
   config: mocks.config,
   activeNetwork: 'testnet',
   // startAquariusIngester / ingestAquariusPair resolve the per-network Aquarius
@@ -21,7 +22,13 @@ vi.mock('../config', () => ({
   getNetworkConfig: () => mocks.config,
 }))
 vi.mock('../pairsRegistry', () => mocks.pairsRegistry)
-vi.mock('../db', () => ({ upsertPricePoints: vi.fn().mockResolvedValue(undefined) }))
+vi.mock('../db', () => ({
+  upsertPricePoints: vi.fn().mockImplementation((points: any[]) => ({
+    inserted: points,
+    duplicate: [],
+    quarantined: [],
+  })),
+}))
 vi.mock('../webhookDispatcher', () => ({ dispatchPriceUpdate: vi.fn().mockResolvedValue(undefined) }))
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'

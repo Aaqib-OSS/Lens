@@ -95,7 +95,13 @@ Every venue adapter explicitly declares its `sourceTimeCapability`:
 | **AMM (Reserve Snapshots)** | `unavailable` | - | State snapshot; `source_time` is `null`. |
 | **Soroswap AMM** | `unavailable` | - | Soroban contract simulation; `source_time` is `null`. Never fabricates timestamps. |
 | **Aquarius AMM** | `unavailable` | - | Pool API state snapshot; `source_time` is `null`. Never fabricates timestamps. |
-| **CEX Adapters** | `provided` | `exchange_timestamp` | Native exchange-reported ticker/trade timestamp. |
+| **KuCoin / Coinbase** | `provided` | `exchange_timestamp` | Native exchange-reported ticker/trade timestamp. |
+| **Gate.io** | `unavailable` | - | Ticker endpoint returns no time; `source_time` is `null`. Never fabricates timestamps. |
+
+### Ingestion Cursor Initialization & Lookback
+
+When a new pair or liquidity pool is added without a saved indexer state in `indexer_state`, live ingesters (SDEX and AMM trade ingestion) start at the present by default (`cursor=now`). This prevents fresh ingesters from walking past years of trade history and serving stale prices as fresh observation-time prices.
+Operators can configure an optional initial lookback via `INGEST_INITIAL_LOOKBACK_HOURS` in `.env`. Historical ingestion prior to the live starting cursor is handled explicitly via the backfill CLI (`npm run backfill`).
 
 ### Bucketing Rationale
 

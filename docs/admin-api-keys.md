@@ -46,31 +46,47 @@ creating one per admin, then unset `ADMIN_TOKEN` once nobody depends on it. A
 server with no `ADMIN_TOKEN` still accepts a valid named credential; anything
 else gets `503 admin_not_configured`.
 
+Each key records the admin who created it in `created_by_admin_id`.
+
 ## Audit log
 
-Key creation, rotation and revocation, and every rejected admin secret, are
-written to the `audit_logs` table with the acting admin, the target key, the
-source address and a details object. The address is `request.ip`, never the
-client-supplied `X-Forwarded-For` header, which the person being audited could
-forge. Lens does not currently set Fastify's `trustProxy`, so behind a load
-balancer this is the balancer's address.
+API key creation, rotation, and revocation (`key_created`, `key_rotated`,
+`key_revoked`), admin credential creation and revocation
+(`admin_credential_created`, `admin_credential_revoked`), and rejected admin
+secrets (`admin_auth_failed`) are written to the `audit_logs` table with the
+acting admin, the target key or credential id, the source address, and a
+details object. Plaintext keys, key hashes, and admin tokens are never written
+to `audit_logs`. The address is `request.ip`, never the client-supplied
+`X-Forwarded-For` header, which the person being audited could forge. Lens does
+not currently set Fastify's `trustProxy`, so behind a load balancer this is the
+balancer's address.
 
 ```http
 GET /admin/audit?limit=100
+X-Admin-Token: <ADMIN_TOKEN or an admin_ credential>
 ```
 
 `limit` defaults to 100 and is capped at 1000; newest first. An audit write that
 fails is logged at error level and does not fail the operation it describes.
 
-**Retention:** `audit_logs` is deliberately append-only with no automatic
-pruning. Admin key lifecycle events are low-volume and are the primary record
-needed for incident review and compliance; operators who must enforce a fixed
-retention window can archive or prune rows older than their policy directly in
-PostgreSQL on the indexed `timestamp` column.
+**Failed-auth throttling:** Because admin authentication rejects invalid tokens
+before the route rate limiter runs, `admin_auth_failed` database writes are
+capped at `AUDIT_AUTH_FAIL_MAX_PER_IP_PER_MIN` rows per source IP per minute
+(default 5) and `AUDIT_AUTH_FAIL_MAX_PER_MIN` rows per instance per minute
+globally (default 60). Setting either limit to `0` suppresses failed-auth rows
+completely while keeping the `admin_auth_failures_total` metric and `401`
+responses unchanged. Authenticated admin actions are never throttled.
+
+**Retention:** `src/jobs/adminAuditRetention.ts` prunes `audit_logs` rows older
+than `AUDIT_LOG_RETENTION_DAYS` (default 90 days, minimum floor 1 day) on an
+hourly schedule in bounded batches, with automatic in-process fallback when
+Redis is unavailable.
 
 ## Key lifetime
 
-A new key expires `API_KEY_DEFAULT_LIFETIME_DAYS` days after creation (default
-365). Set it to `0` for keys that never expire, or pass `expiresAt` to
-`POST /admin/keys` to choose a date for one key. Each key records the admin who
-created it in `created_by_admin_id`.
+A new key has no expiry unless `API_KEY_DEFAULT_LIFETIME_DAYS` is set. With it
+set, keys from `POST /admin/keys`, key rotation and `npm run key:issue` expire
+that many days after creation; `0` or an empty value means no expiry, and a value
+that is not a whole number is an error. Pass `expiresAt` to `POST /admin/keys` to
+choose a date for one key. There is no lifetime by default because a key must not
+stop working on a date nobody chose.

@@ -37,6 +37,7 @@ import {
   toDecimalString,
   type ExactDecimal,
 } from './decimal'
+import { getEnvironment } from '../../environment'
 
 const log = createLogger('ingest:cex:coinbase')
 
@@ -214,6 +215,8 @@ export interface CoinbaseProduct {
  * than from a binary approximation of what the exchange sent.
  */
 export interface CoinbaseTicker extends CexTicker {
+  /** Coinbase always reports a time for a ticker; narrowed from CexTicker. */
+  timestamp: Date
   /** Product the quote was read from, e.g. "XLM-USD". */
   productId: string
   /** Fields exactly as Coinbase sent them; a field is absent when it was missing. */
@@ -236,7 +239,7 @@ export class CoinbaseAdapter implements CexAdapter {
 
   constructor(options: CoinbaseAdapterOptions = {}) {
     this.baseUrl =
-      options.baseUrl ?? process.env.COINBASE_EXCHANGE_BASE_URL ?? COINBASE_DEFAULT_BASE_URL
+      options.baseUrl ?? getEnvironment().COINBASE_EXCHANGE_BASE_URL ?? COINBASE_DEFAULT_BASE_URL
     this.maxRetries = options.maxRetries ?? 3
     this.initialBackoffMs = options.initialBackoffMs ?? 500
     this.maxBackoffMs = options.maxBackoffMs ?? 60_000

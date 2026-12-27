@@ -1,13 +1,13 @@
 import { activeNetwork, type NetworkName } from '../../config'
 import { getActivePairs } from '../../pairsRegistry'
 import { upsertPricePoints } from '../../db'
-import { dispatchPriceUpdate } from '../../webhookDispatcher'
 import { publishPriceUpdate } from '../../events'
 import { createLogger } from '../../logger'
 import { runCycleWithDeadline } from '../cycleDeadline'
 import type { WatchedPair } from '../../types'
 import type { VenueAdapter, VenuePricePoint } from './types'
 import { ingest_cycle_duration_seconds, ingest_errors_total, markIngestSuccess } from '../../metrics'
+import { DEFAULT_STALENESS_MS, recordVenueAbandoned, recordVenueWrite, setVenueStalenessThreshold } from '../../venueHeartbeat'
 
 const log = createLogger('ingester:runner')
 
@@ -50,44 +50,46 @@ export async function writeVenuePricePoints(
   points: VenuePricePoint[],
   pair: WatchedPair,
   network: NetworkName,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onChain: boolean = true
 ): Promise<void> {
   if (points.length === 0) return
 
   // Cycle-deadline checkpoint (#351): an abandoned cycle skips the write it
   // has not started yet. The checkpoint is before the unit's only statement,
   // never between statements — `upsertPricePoints` is a single
-  // `createMany(skipDuplicates)`, so it writes all of these points or none of
-  // them, and the events below fire only for points that actually landed.
+  // `INSERT ... ON CONFLICT DO NOTHING`, so it writes all of these points or
+  // none of them, and the events below fire only for points that actually landed.
   if (signal?.aborted) return
 
-  const res = await upsertPricePoints(points as any, network)
+  const { inserted } = await upsertPricePoints(points, network)
+
+  // A duplicate-only cycle still proves the venue answered and the ingester is
+  // alive, so liveness is recorded here. New data is a separate signal: the
+  // events below fire only for points that actually landed.
   markIngestSuccess(venue, network)
-  const acceptedPoints: VenuePricePoint[] = (res && typeof res === 'object' && 'acceptedPoints' in res)
-    ? (res as any).acceptedPoints
-    : points
+  if (inserted.length === 0) return
 
-  if (acceptedPoints.length === 0) return
+  const latest = inserted[inserted.length - 1]
+  recordVenueWrite(latest.source, network)
+  const { currentPrice } = setLastPrice(venue, network, pair.pairKey, latest.price)
 
-  const latest = acceptedPoints[acceptedPoints.length - 1]
-  const { previousPrice, currentPrice } = setLastPrice(venue, network, pair.pairKey, latest.price)
+  // Off-chain venues (onChain: false in the registry) must not emit price
+  // updates: an exchange quote is not the pair's on-chain price (#848).
+  if (!onChain) return
 
   publishPriceUpdate({
     pair: pair.pairKey,
     price: currentPrice,
-    ts: latest.observedAt ? latest.observedAt.toISOString() : (latest.timestamp ? latest.timestamp.toISOString() : new Date().toISOString()),
+    ts: latest.sourceTime
+      ? latest.sourceTime.toISOString()
+      : latest.observedAt
+        ? latest.observedAt.toISOString()
+        : latest.timestamp
+          ? latest.timestamp.toISOString()
+          : new Date().toISOString(),
     network,
   })
-
-  dispatchPriceUpdate({
-    assetA: pair.assetA.code,
-    assetB: pair.assetB.code,
-    previousPrice,
-    currentPrice,
-    network,
-  }).catch((err) =>
-    createLogger(`ingester:${venue.toLowerCase()}`).error({ err }, 'webhook dispatch error')
-  )
 }
 
 // ── Sleep Helper ──────────────────────────────────────────────────────────────
@@ -137,6 +139,14 @@ export async function startVenueAdapter(
 
   log.info({ venue: adapter.name, network }, 'starting venue adapter')
 
+  // A venue polled rarely needs a longer bound, or it would look stale between
+  // two good polls (#219).
+  setVenueStalenessThreshold(
+    adapter.source,
+    network,
+    Math.max(DEFAULT_STALENESS_MS, 3 * adapter.getPollIntervalMs(network))
+  )
+
   const ingestLog = createLogger(`ingester:${adapter.name.toLowerCase()}`)
   let consecutiveErrors = 0
   while (!options.stopSignal?.aborted) {
@@ -153,6 +163,8 @@ export async function startVenueAdapter(
         venue: adapter.name,
         network,
         cycle: async (signal) => {
+          // A venue that hangs from the first cycle on would otherwise look like one that was not polled yet (#219).
+          signal.addEventListener('abort', () => recordVenueAbandoned(adapter.source, network), { once: true })
           const pairs = getActivePairs(network)
           for (const pair of pairs) {
             // Abandonment checkpoint (#351): the deadline has fired — do not

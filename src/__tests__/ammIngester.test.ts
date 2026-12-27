@@ -5,7 +5,11 @@ vi.mock('../db', () => ({
       create: vi.fn(),
     },
   },
-  upsertPricePoints: vi.fn(),
+  upsertPricePoints: vi.fn().mockImplementation((points: any[]) => ({
+    inserted: points,
+    duplicate: [],
+    quarantined: [],
+  })),
   getIndexerState: vi.fn(),
   setIndexerCursor: vi.fn(),
 }))
@@ -63,7 +67,11 @@ describe('AMM Ingester', () => {
       const createSnapshot = vi.fn()
       vi.doMock('../db', () => ({
         prisma: { poolSnapshot: { create: createSnapshot } },
-        upsertPricePoints: vi.fn(),
+        upsertPricePoints: vi.fn().mockImplementation((points: any[]) => ({
+          inserted: points,
+          duplicate: [],
+          quarantined: [],
+        })),
         getIndexerCursor: vi.fn(),
         setIndexerCursor: vi.fn(),
       }))
@@ -146,6 +154,62 @@ describe('AMM Ingester', () => {
       '277710193062797313-0',
       'mainnet',
       64659443
+    )
+  })
+
+  it('starts fresh AMM ingester from now by default when no saved cursor exists', async () => {
+    vi.mocked(getIndexerState).mockResolvedValue({ cursor: null, ledger: null })
+    global.fetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes('/trades?order=desc&limit=1')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: async () => ({ _embedded: { records: [{ paging_token: '888888-0' }] } }),
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({ _embedded: { records: [] } }),
+      }
+    })
+
+    await ingestPoolTrades({ id: 'pool-1' }, mockPair as any, 'mainnet')
+
+    expect(setIndexerCursor).toHaveBeenCalledWith(
+      'amm:mainnet:pool-1',
+      '888888-0',
+      'mainnet',
+      undefined
+    )
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining('cursor=888888-0'),
+      expect.anything(),
+    )
+  })
+
+  it('does not save literal "now" as cursor when latest trade lookup fails (#636)', async () => {
+    vi.mocked(getIndexerState).mockResolvedValue({ cursor: null, ledger: null })
+    global.fetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes('/trades?order=desc&limit=1')) {
+        throw new Error('Horizon timeout')
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({ _embedded: { records: [] } }),
+      }
+    })
+
+    await ingestPoolTrades({ id: 'pool-1' }, mockPair as any, 'mainnet')
+
+    expect(setIndexerCursor).not.toHaveBeenCalled()
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining('cursor=now'),
+      expect.anything(),
     )
   })
 })

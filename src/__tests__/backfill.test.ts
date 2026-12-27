@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import Fastify from 'fastify'
+import { setBackfillDatabaseHandles, type BackfillDatabaseHandles } from '../backfill/handles'
 
 const { mockPrisma, mockPgPool, mockUpsertPricePoints, storedGaps, storedPoints } = vi.hoisted(() => {
   interface StoredGap {
@@ -134,28 +135,39 @@ const { mockPrisma, mockPgPool, mockUpsertPricePoints, storedGaps, storedPoints 
   }
 
   const mockUpsertPricePoints = vi.fn(async (points: any[], network: any) => {
-    if (points.length === 0) return 0
-    const res = await mockPrisma.pricePoint.createMany({
-      data: points.map(p => ({
-        id: p.id ?? (p.eventId ? `${network}:${p.source}:${p.eventId}` : undefined),
-        network,
-        assetA: p.assetA,
-        assetB: p.assetB,
-        pairKey: p.pairKey,
-        source: p.source,
-        poolId: p.poolId ?? null,
-        price: p.price,
-        baseVolume: p.baseVolume,
-        counterVolume: p.counterVolume,
-        ledger: p.ledger,
-        observedAt: p.observedAt ?? p.timestamp ?? new Date(),
-        sourceTime: p.sourceTime !== undefined ? p.sourceTime : null,
-        timestamp: p.timestamp ?? p.observedAt ?? new Date(),
-        eventId: p.eventId ?? null,
-      })),
-      skipDuplicates: true,
-    })
-    return res.count
+    if (points.length === 0) return { inserted: [], duplicate: [], quarantined: [] }
+    const inserted: any[] = []
+    const duplicate: any[] = []
+    for (const p of points) {
+      const observedAt = p.observedAt ?? p.timestamp ?? new Date()
+      const sourceTime = p.sourceTime !== undefined ? p.sourceTime : null
+      const timestamp = p.timestamp ?? observedAt
+      const res = await mockPrisma.pricePoint.createMany({
+        data: [
+          {
+            id: p.id ?? (p.eventId ? `${network}:${p.source}:${p.eventId}` : undefined),
+            network,
+            assetA: p.assetA,
+            assetB: p.assetB,
+            pairKey: p.pairKey,
+            source: p.source,
+            poolId: p.poolId ?? null,
+            price: p.price,
+            baseVolume: p.baseVolume,
+            counterVolume: p.counterVolume,
+            ledger: p.ledger,
+            timestamp,
+            observedAt,
+            sourceTime,
+            eventId: p.eventId ?? null,
+          },
+        ],
+        skipDuplicates: true,
+      })
+      if (res.count > 0) inserted.push(p)
+      else duplicate.push(p)
+    }
+    return { inserted, duplicate, quarantined: [] }
   })
 
   return { mockPrisma, mockPgPool, mockUpsertPricePoints, storedGaps, storedPoints }
@@ -167,9 +179,15 @@ vi.mock('../db', () => ({
   upsertPricePoints: mockUpsertPricePoints,
 }))
 
-// Attach mocks to globalThis so gaps.ts and db.ts share them cleanly
-;(globalThis as any).__lens_prisma = mockPrisma
-;(globalThis as any).__lens_pgPool = mockPgPool
+// Inject the backfill dependencies without importing src/db.ts in this suite.
+function installMockBackfillDatabaseHandles() {
+  setBackfillDatabaseHandles({
+    prisma: mockPrisma as unknown as BackfillDatabaseHandles['prisma'],
+    pgPool: mockPgPool as unknown as BackfillDatabaseHandles['pgPool'],
+  })
+}
+
+installMockBackfillDatabaseHandles()
 
 const mockHorizonTrades = vi.fn()
 vi.mock('../network/clients', () => ({
@@ -189,6 +207,43 @@ vi.mock('../network/clients', () => ({
   getRpcServer: () => ({}),
 }))
 
+// A backfill now begins paging at the ledger closest to `start`, which it finds
+// by asking Horizon's ledger index (#653). Serve that index from memory — no
+// test here may reach a real network — with `closed_at` advancing 6 seconds per
+// ledger, as it does on a live network.
+const LEDGER_BASE_MS = Date.parse('2026-10-01T00:00:00.000Z')
+const LEDGER_INTERVAL_MS = 6_000
+
+// Stubbed again before each test, because some tests replace it and then unstub.
+beforeEach(() => {
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+    const url = new URL(String(input))
+    const body = (payload: unknown) =>
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+
+    if (url.pathname === '/ledgers' && url.searchParams.get('order') === 'desc') {
+      const tip = 60_000_000
+      return body({
+        _embedded: { records: [{ sequence: tip, closed_at: new Date(LEDGER_BASE_MS + tip * LEDGER_INTERVAL_MS).toISOString() }] },
+      })
+    }
+
+    if (url.pathname === '/ledgers' && url.searchParams.get('order') === 'asc') {
+      return body({ _embedded: { records: [{ sequence: 1, closed_at: new Date(LEDGER_BASE_MS + LEDGER_INTERVAL_MS).toISOString() }] } })
+    }
+    const match = /^\/ledgers\/(\d+)$/.exec(url.pathname)
+    if (match) {
+      const sequence = Number(match[1])
+      return body({ sequence, closed_at: new Date(LEDGER_BASE_MS + sequence * LEDGER_INTERVAL_MS).toISOString() })
+    }
+
+    throw new Error(`unexpected Horizon request ${url.pathname}`)
+  }))
+})
+
 import { detectGaps, recordGaps, findOverlappingGaps, supportsHistory } from '../backfill/gaps'
 import { backfill } from '../backfill/backfillService'
 import { deriveSdexPricePoints } from '../ingest/venues/sdex'
@@ -203,8 +258,7 @@ describe('Gap Detection & Idempotent Recording', () => {
     storedGaps.length = 0
     storedPoints.length = 0
     vi.clearAllMocks()
-    ;(globalThis as any).__lens_prisma = mockPrisma
-    ;(globalThis as any).__lens_pgPool = mockPgPool
+    installMockBackfillDatabaseHandles()
   })
 
   it('determines source history support correctly', () => {
@@ -341,8 +395,7 @@ describe('Backfill Command & Idempotent Refetch', () => {
     storedGaps.length = 0
     storedPoints.length = 0
     vi.clearAllMocks()
-    ;(globalThis as any).__lens_prisma = mockPrisma
-    ;(globalThis as any).__lens_pgPool = mockPgPool
+    installMockBackfillDatabaseHandles()
   })
 
   it('validates input ranges (start < end, not in future)', async () => {
@@ -408,6 +461,138 @@ describe('Backfill Command & Idempotent Refetch', () => {
 
     // Verify stored gap is updated to filled
     expect(storedGaps[0].status).toBe('filled')
+  })
+
+  it('leaves the uncovered part of a gap open when a later page fails, and reports the covered range', async () => {
+    const start = new Date('2026-10-15T00:00:00Z')
+    const end = new Date('2026-10-15T02:00:00Z')
+    const coveredUntil = new Date('2026-10-15T01:00:00Z')
+
+    await recordGaps({
+      network: 'testnet',
+      pair: 'XLM/USDC',
+      source: 'SDEX',
+      gaps: [{ start, end, status: 'open' }],
+    })
+
+    mockHorizonTrades
+      .mockResolvedValueOnce({
+        records: [
+          {
+            id: 'trade-page-1',
+            paging_token: `${(50000n << 32n).toString()}-1`,
+            ledger_close_time: coveredUntil.toISOString(),
+            base_asset_type: 'native',
+            counter_asset_code: 'USDC',
+            price: { n: 25, d: 100 },
+            base_amount: '100',
+            counter_amount: '25',
+          },
+        ],
+      })
+      .mockRejectedValueOnce(new Error('Horizon returned HTTP 503'))
+
+    const result = await backfill({
+      source: 'SDEX',
+      pair: 'XLM/USDC',
+      start,
+      end,
+      network: 'testnet',
+    })
+
+    expect(result.success).toBe(false)
+    expect(result.pointsIngested).toBe(1)
+    expect(result.coveredUntil?.toISOString()).toBe(coveredUntil.toISOString())
+    expect(result.resumeFrom?.toISOString()).toBe(coveredUntil.toISOString())
+    expect(result.message).toContain('Horizon returned HTTP 503')
+    expect(result.gapsFilled).toBe(1)
+
+    const filled = storedGaps.find(g => g.status === 'filled')
+    const open = storedGaps.find(g => g.status === 'open')
+    expect(filled?.start.toISOString()).toBe(start.toISOString())
+    expect(filled?.end.toISOString()).toBe(coveredUntil.toISOString())
+    expect(open?.start.toISOString()).toBe(coveredUntil.toISOString())
+    expect(open?.end.toISOString()).toBe(end.toISOString())
+  })
+
+  it('treats an AMM body without _embedded.records as a failure and leaves the gap open', async () => {
+    const start = new Date('2026-10-15T00:00:00Z')
+    const end = new Date('2026-10-15T02:00:00Z')
+
+    await recordGaps({
+      network: 'testnet',
+      pair: 'XLM/USDC',
+      source: 'AMM',
+      gaps: [{ start, end, status: 'open' }],
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({}),
+      })),
+    )
+
+    try {
+      const result = await backfill({
+        source: 'AMM',
+        pair: 'XLM/USDC',
+        start,
+        end,
+        network: 'testnet',
+      })
+
+      expect(result.success).toBe(false)
+      expect(result.message).toMatch(/_embedded\.records/)
+      expect(result.gapsFilled).toBe(0)
+      expect(storedGaps).toHaveLength(1)
+      expect(storedGaps[0].status).toBe('open')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('treats a non-2xx AMM response as a failure', async () => {
+    const start = new Date('2026-10-15T00:00:00Z')
+    const end = new Date('2026-10-15T02:00:00Z')
+
+    await recordGaps({
+      network: 'testnet',
+      pair: 'XLM/USDC',
+      source: 'AMM',
+      gaps: [{ start, end, status: 'open' }],
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 500,
+        headers: { get: () => null },
+        json: async () => ({}),
+      })),
+    )
+
+    try {
+      const result = await backfill({
+        source: 'AMM',
+        pair: 'XLM/USDC',
+        start,
+        end,
+        network: 'testnet',
+      })
+
+      expect(result.success).toBe(false)
+      expect(result.message).toContain('HTTP 500')
+      expect(result.gapsFilled).toBe(0)
+      expect(storedGaps).toHaveLength(1)
+      expect(storedGaps[0].status).toBe('open')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('proves idempotency on re-run: second run inserts 0 points and changes nothing', async () => {
@@ -476,8 +661,7 @@ describe('Permanent Gaps (Non-history Sources)', () => {
     storedGaps.length = 0
     storedPoints.length = 0
     vi.clearAllMocks()
-    ;(globalThis as any).__lens_prisma = mockPrisma
-    ;(globalThis as any).__lens_pgPool = mockPgPool
+    installMockBackfillDatabaseHandles()
   })
 
   it('marks newly detected gaps for non-history sources as permanent', async () => {
@@ -524,8 +708,7 @@ describe('Incomplete Window Declarations in API Responses', () => {
     storedGaps.length = 0
     storedPoints.length = 0
     vi.clearAllMocks()
-    ;(globalThis as any).__lens_prisma = mockPrisma
-    ;(globalThis as any).__lens_pgPool = mockPgPool
+    installMockBackfillDatabaseHandles()
   })
 
   async function buildTestApp() {
@@ -629,8 +812,7 @@ describe('Backfill ObservedAt & SourceTime Consistency (#655)', () => {
     storedGaps.length = 0
     storedPoints.length = 0
     vi.clearAllMocks()
-    ;(globalThis as any).__lens_prisma = mockPrisma
-    ;(globalThis as any).__lens_pgPool = mockPgPool
+    installMockBackfillDatabaseHandles()
   })
 
   it('stamps backfilled SDEX trades with ledger_close_time for observedAt and sourceTime, landing in the historical candle hour', async () => {
@@ -683,9 +865,17 @@ describe('Backfill ObservedAt & SourceTime Consistency (#655)', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) => {
+        const u = new URL(String(url))
+        if (u.pathname === '/ledgers') {
+          const seq = u.searchParams.get('order') === 'asc' ? 1 : 60_000_000
+          return { ok: true, headers: new Headers(), json: async () => ({ _embedded: { records: [{ sequence: seq, closed_at: new Date(LEDGER_BASE_MS + seq * LEDGER_INTERVAL_MS).toISOString() }] } }) }
+        }
+        const lm = /^\/ledgers\/(\d+)$/.exec(u.pathname)
+        if (lm) { const seq = Number(lm[1]); return { ok: true, headers: new Headers(), json: async () => ({ sequence: seq, closed_at: new Date(LEDGER_BASE_MS + seq * LEDGER_INTERVAL_MS).toISOString() }) } }
         if (String(url).includes('/liquidity_pools?')) {
           return {
             ok: true,
+            headers: new Headers(),
             json: async () => ({
               _embedded: { records: [{ id: 'pool-amm-655' }] },
             }),
@@ -695,6 +885,7 @@ describe('Backfill ObservedAt & SourceTime Consistency (#655)', () => {
           const isFirst = !String(url).includes('cursor=5190000099')
           return {
             ok: true,
+            headers: new Headers(),
             json: async () => ({
               _embedded: {
                 records: isFirst
@@ -713,7 +904,7 @@ describe('Backfill ObservedAt & SourceTime Consistency (#655)', () => {
             }),
           }
         }
-        return { ok: true, json: async () => ({ _embedded: { records: [] } }) }
+        return { ok: true, headers: new Headers(), json: async () => ({ _embedded: { records: [] } }) }
       })
     )
 

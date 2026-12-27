@@ -1,10 +1,15 @@
 import { Queue, Worker } from 'bullmq'
-import { pgPool } from '../db'
+import { DEFAULT_JOB_OPTIONS } from './jobOptions'
+// Retention is deliberate long work: longRunningDb runs each statement with
+// DB_LONG_RUNNING_STATEMENT_TIMEOUT_MS (default: no limit) instead of the
+// pool-wide DB_STATEMENT_TIMEOUT_MS that guards request traffic.
+import { longRunningDb } from '../db'
 import { activeNetwork, type NetworkName } from '../config'
 import { getEnabledNetworks } from '../network/enabledNetworks'
 import { createLogger } from '../logger'
 import { runJob, recordJobRowsDeleted } from './jobMetrics'
 import { scheduleRetentionJob } from './scheduleRetentionJob'
+import { getEnvironment } from '../environment'
 
 const log = createLogger('job:rate-retention')
 
@@ -13,7 +18,7 @@ const QUEUE_NAME = `${activeNetwork}:rate-retention`
 /** Lending rates older than this many days are pruned by the retention job. */
 export const RATE_RETENTION_DAYS = 30
 /** Maximum rows removed by one database statement during a retention run. */
-export const RATE_PRUNE_BATCH_SIZE = Number(process.env.RATE_PRUNE_BATCH_SIZE ?? 1_000)
+export const RATE_PRUNE_BATCH_SIZE = Number(getEnvironment().RATE_PRUNE_BATCH_SIZE ?? 1_000)
 
 export interface RatePruneProgress {
   network: NetworkName
@@ -23,18 +28,17 @@ export interface RatePruneProgress {
 }
 
 function redisConnection() {
-  const url = process.env.REDIS_URL
+  const url = getEnvironment().REDIS_URL
   if (url) return { url }
   return { host: 'localhost', port: 6379 }
 }
 
 export function createRateRetentionQueue() {
-  // One attempt, pinned: BullMQ's default is already 1, but a failed hourly
-  // run must be stored as failed, not retried forever — the next repeat
-  // fires on schedule. See src/jobs/jobMetrics.ts.
+  // DEFAULT_JOB_OPTIONS: one pinned attempt, and finished jobs
+  // trimmed to a bounded recent count (#695). See ./jobOptions.ts.
   return new Queue(QUEUE_NAME, {
     connection: redisConnection(),
-    defaultJobOptions: { attempts: 1 },
+    defaultJobOptions: DEFAULT_JOB_OPTIONS,
   })
 }
 
@@ -57,7 +61,7 @@ export async function pruneOldRates(
   let batchNumber = 0
 
   while (true) {
-    const result = await pgPool.query(
+    const result = await longRunningDb.query(
       `WITH batch AS (
          SELECT ctid
          FROM lending_rates
@@ -90,9 +94,25 @@ export async function pruneOldRates(
 /**
  * Prunes every network in `getEnabledNetworks()` and returns the pruned row
  * count per network.
+ *
+ * Single-flight: the boot pass and the immediate scheduled run would otherwise
+ * drain the same table at once. A second caller joins the run in progress.
  */
-export async function pruneAllRateNetworks(
+let pruneInFlight: Promise<Partial<Record<NetworkName, number>>> | null = null
+
+export function pruneAllRateNetworks(
   retentionDays: number = RATE_RETENTION_DAYS
+): Promise<Partial<Record<NetworkName, number>>> {
+  if (pruneInFlight) return pruneInFlight
+
+  pruneInFlight = pruneAllRateNetworksOnce(retentionDays).finally(() => {
+    pruneInFlight = null
+  })
+  return pruneInFlight
+}
+
+async function pruneAllRateNetworksOnce(
+  retentionDays: number
 ): Promise<Partial<Record<NetworkName, number>>> {
   const counts: Partial<Record<NetworkName, number>> = {}
   const errors: Error[] = []

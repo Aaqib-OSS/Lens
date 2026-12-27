@@ -1,12 +1,13 @@
 import { amm_snapshots_total, trades_ingested_total, last_trade_timestamp, markIngestSuccess } from '../../metrics'
 import { config, activeNetwork, getNetworkConfig, type NetworkName } from '../../config'
 import { upsertPricePoints, getIndexerState, setIndexerCursor, prisma } from '../../db'
-import { resolvePageLedgers } from '../toid'
-import { dispatchPriceUpdate } from '../../webhookDispatcher'
+import { calculateStartingCursor, resolvePageLedgers } from '../toid'
 import { publishPriceUpdate } from '../../events'
 import { createLogger } from '../../logger'
+import { recordVenueReadSuccess, recordVenueWrite, recordVenueFailure } from '../../venueHeartbeat'
 import type { WatchedPair } from '../../types'
 import type { VenueAdapter, VenuePricePoint } from './types'
+import { ammVenueDescription } from './descriptions'
 import { fetchHorizonJson, HorizonRateLimitError } from './horizon'
 import {
   getLastPrice,
@@ -17,6 +18,12 @@ import {
 import { fetchWithTimeout } from '../../fetch'
 import { fetchOk, fetchFailed, type FetchResult } from '../fetchResult'
 import { recordSourceFailure, clearSourceFailure } from '../sourceFailures'
+import {
+  horizonAssetLabel,
+  horizonReserveAsset,
+  horizonTradeBaseAsset,
+  isHorizonBaseAssetA,
+} from '../../utils/horizonAsset'
 
 const log = createLogger('ingester:amm')
 
@@ -108,8 +115,20 @@ export async function snapshotPool(
     const r0 = pool.reserves[0]
     const r1 = pool.reserves[1]
 
-    const code0 = r0.asset === 'native' ? 'XLM' : r0.asset.split(':')[0]
-    const isForward = code0 === pair.assetA.code
+    // Which reserve is assetA is decided by its full identity (type, code
+    // and issuer), never by its code alone (#656): the two sides of a pair
+    // can share a code under different issuers. A first reserve matching
+    // neither side means this pool is not the pair it was handed to us as,
+    // so it is skipped and logged rather than priced by guesswork.
+    const reserveAsset = horizonReserveAsset(r0)
+    const isForward = isHorizonBaseAssetA(reserveAsset, pair)
+    if (isForward === null) {
+      log.warn(
+        { pair: pair.pairKey, pool: pool.id, reserveAsset: horizonAssetLabel(reserveAsset) },
+        'skipping AMM pool snapshot whose first reserve matches neither side of the pair'
+      )
+      return
+    }
 
     const reserveA = parseFloat(isForward ? r0.amount : r1.amount)
     const reserveB = parseFloat(isForward ? r1.amount : r0.amount)
@@ -137,7 +156,7 @@ export async function snapshotPool(
     // Also record spot price as a price point (no volume — it's a snapshot, not a trade)
     if (spotPrice > 0) {
       const now = new Date()
-      const res = await upsertPricePoints(
+      const { inserted } = await upsertPricePoints(
         [
           {
             assetA: pair.assetA.code,
@@ -164,30 +183,29 @@ export async function snapshotPool(
         ],
         network
       )
+
+      // Unchanged pool state is a successful poll, not a new observation.
+      // Only a row that landed is announced to subscribers and webhooks.
       markIngestSuccess('AMM', network)
-      const acceptedPoints: any[] = (res && typeof res === 'object' && 'acceptedPoints' in res)
-        ? (res as any).acceptedPoints
-        : [spotPrice]
+      if (inserted.length === 0) return
+      recordVenueWrite(AMM_SOURCE, network)
 
-      if (acceptedPoints.length > 0) {
-        const trackerKey = pair.pairKey
-        const { previousPrice } = setLastPrice('AMM', network, trackerKey, spotPrice)
+      const trackerKey = pair.pairKey
+      setLastPrice('AMM', network, trackerKey, spotPrice)
 
-        publishPriceUpdate({
-          pair: pair.pairKey,
-          price: spotPrice,
-          ts: new Date().toISOString(),
-          network,
-        })
+      const latestSnapshot = inserted[inserted.length - 1]
+      publishPriceUpdate({
+        pair: pair.pairKey,
+        price: spotPrice,
+        ts: (
+          latestSnapshot.sourceTime ??
+          latestSnapshot.observedAt ??
+          latestSnapshot.timestamp ??
+          new Date()
+        ).toISOString(),
+        network,
+      })
 
-        dispatchPriceUpdate({
-          assetA: pair.assetA.code,
-          assetB: pair.assetB.code,
-          previousPrice,
-          currentPrice: spotPrice,
-          network,
-        }).catch((err) => log.error({ pool: pool.id, err }, 'webhook dispatch error'))
-      }
     }
   } catch (err) {
     log.error({ pool: pool.id, err }, 'snapshot error')
@@ -202,7 +220,48 @@ export async function ingestPoolTrades(
 ): Promise<void> {
   const stateId = `amm:${network}:${pool.id}`
   const state = await getIndexerState(stateId, network)
-  const cursor = state.cursor ?? '0'
+  let cursor = state.cursor
+  let initialLedger: number | null = state.ledger
+
+  if (!cursor) {
+    if (config.indexer.initialLookbackHours > 0) {
+      try {
+        const latestLedgerData = await fetchHorizonJson<any>(
+          `${getNetworkConfig(network).horizon.url}/ledgers?order=desc&limit=1`,
+          network,
+          { signal }
+        )
+        const curLedger = latestLedgerData._embedded?.records?.[0]?.sequence ?? null
+        cursor = calculateStartingCursor(config.indexer.initialLookbackHours, curLedger)
+      } catch (err) {
+        log.warn({ poolId: pool.id, network, err }, 'failed to fetch latest ledger for lookback, falling back to now')
+        cursor = 'now'
+      }
+    } else {
+      cursor = 'now'
+    }
+
+    if (cursor === 'now') {
+      try {
+        const latestTradeData = await fetchHorizonJson<any>(
+          `${getNetworkConfig(network).horizon.url}/trades?order=desc&limit=1`,
+          network,
+          { signal }
+        )
+        const rec = latestTradeData._embedded?.records?.[0]
+        if (rec?.paging_token) {
+          cursor = String(rec.paging_token)
+        }
+      } catch (err) {
+        log.warn({ poolId: pool.id, network, err }, 'failed to resolve "now" trade paging_token, using "now"')
+      }
+    }
+
+    if (cursor !== 'now') {
+      await setIndexerCursor(stateId, cursor, network, initialLedger ?? undefined)
+      log.info({ poolId: pool.id, network, cursor, lookbackHours: config.indexer.initialLookbackHours }, 'fresh AMM ingester started')
+    }
+  }
 
   try {
     if (signal?.aborted) return
@@ -213,6 +272,9 @@ export async function ingestPoolTrades(
       { signal }
     )
     const records = data._embedded?.records ?? []
+    // Horizon answered for this pool. No new trades and unchanged reserves
+    // write nothing, and the venue is still alive (#219).
+    recordVenueReadSuccess(AMM_SOURCE, network)
 
     if (!records.length) return
 
@@ -229,9 +291,21 @@ export async function ingestPoolTrades(
       return
     }
 
-    const points: VenuePricePoint[] = records.map((t: any, i: number) => {
-      const baseCode = t.base_asset_type === 'native' ? 'XLM' : t.base_asset_code
-      const isForward = baseCode === pair.assetA.code
+    const points: VenuePricePoint[] = []
+    records.forEach((t: any, i: number) => {
+      // Direction is decided by the base asset's full identity (type, code
+      // and issuer), never by its code alone (#656). A base asset matching
+      // neither side is skipped and logged; the cursor below still advances
+      // past the page, so one unusable record cannot wedge the pool.
+      const baseAsset = horizonTradeBaseAsset(t)
+      const isForward = isHorizonBaseAssetA(baseAsset, pair)
+      if (isForward === null) {
+        log.warn(
+          { pair: pair.pairKey, pool: pool.id, eventId: t.id, baseAsset: horizonAssetLabel(baseAsset) },
+          'skipping AMM pool trade whose base asset matches neither side of the pair'
+        )
+        return
+      }
       const price = isForward
         ? parseFloat(t.counter_amount) / parseFloat(t.base_amount)
         : parseFloat(t.base_amount) / parseFloat(t.counter_amount)
@@ -239,24 +313,25 @@ export async function ingestPoolTrades(
       const now = new Date()
       const sourceTime = new Date(t.ledger_close_time)
 
-      return {
+      points.push({
         assetA: pair.assetA.code,
         assetB: pair.assetB.code,
         pairKey: pair.pairKey,
         source: 'AMM',
         poolId: pool.id,
         price,
-        baseVolume: parseFloat(t.base_amount),
-        counterVolume: parseFloat(t.counter_amount),
+        // Volumes are stated in pair terms: baseVolume is the assetA amount
+        // (the VWAP weight for a price quoted as assetB per assetA),
+        // whichever side Horizon happened to call the base.
+        baseVolume: parseFloat(isForward ? t.base_amount : t.counter_amount),
+        counterVolume: parseFloat(isForward ? t.counter_amount : t.base_amount),
         ledger: ledgers[i],
         observedAt: now,
         sourceTime,
         timestamp: now,
         eventId: t.id,
-      }
+      })
     })
-
-    const trackerKey = pair.pairKey
 
     // Cycle-deadline checkpoint (#351), ahead of the write SEQUENCE: the page
     // upsert and the cursor advance below commit together, so a cycle
@@ -265,48 +340,46 @@ export async function ingestPoolTrades(
     // on conflict, so dropping out early costs nothing but a refetch.
     if (signal?.aborted) return
 
-    const res = await upsertPricePoints(points, network)
+    const { inserted } = await upsertPricePoints(points, network)
+
+    // A replayed page still means Horizon answered; only inserted rows are new
+    // trades and only those get counters or price events.
     markIngestSuccess('AMM', network)
-    const acceptedPoints: any[] = (res && typeof res === 'object' && 'acceptedPoints' in res)
-      ? (res as any).acceptedPoints
-      : points
-
-    if (acceptedPoints.length > 0) {
-      const latest = acceptedPoints[acceptedPoints.length - 1]
-      const { previousPrice, currentPrice } = setLastPrice(
-        'AMM',
-        network,
-        trackerKey,
-        latest.price
-      )
-
-      trades_ingested_total.inc({ pair: pair.pairKey, network }, acceptedPoints.length)
-      const tradeTime = latest.sourceTime ?? latest.observedAt ?? latest.timestamp
-      last_trade_timestamp.set(
-        { pair: pair.pairKey, network },
-        Math.floor(tradeTime.getTime() / 1000)
-      )
-
-      publishPriceUpdate({
-        pair: pair.pairKey,
-        price: currentPrice,
-        ts: (latest.observedAt ?? latest.timestamp).toISOString(),
-        network,
-      })
-
-      dispatchPriceUpdate({
-        assetA: pair.assetA.code,
-        assetB: pair.assetB.code,
-        previousPrice,
-        currentPrice,
-        network,
-      }).catch((err) => log.error({ pool: pool.id, err }, 'webhook dispatch error'))
-    }
 
     const lastRecord = records[records.length - 1]
     await setIndexerCursor(stateId, lastRecord.paging_token, network, ledgers[ledgers.length - 1])
-    log.info({ pair: pair.pairKey, pool: pool.id, trades: points.length, accepted: acceptedPoints.length }, 'ingested pool trades')
+    if (inserted.length === 0) return
+    recordVenueWrite(AMM_SOURCE, network)
+
+    const latest = inserted[inserted.length - 1]
+    const trackerKey = pair.pairKey
+    const { currentPrice } = setLastPrice(
+      'AMM',
+      network,
+      trackerKey,
+      latest.price
+    )
+
+    trades_ingested_total.inc({ pair: pair.pairKey, network }, inserted.length)
+    last_trade_timestamp.set(
+      { pair: pair.pairKey, network },
+      Math.floor(
+        (latest.sourceTime ?? latest.observedAt ?? latest.timestamp ?? new Date()).getTime() / 1000
+      )
+    )
+    log.info({ pair: pair.pairKey, pool: pool.id, trades: inserted.length }, 'ingested pool trades')
+
+    publishPriceUpdate({
+      pair: pair.pairKey,
+      price: currentPrice,
+      ts: (latest.sourceTime ?? latest.observedAt ?? latest.timestamp ?? new Date()).toISOString(),
+      network,
+    })
+
   } catch (err) {
+    // A cycle abandoned on its own deadline (#351) is our timeout, not a poll
+    // the venue failed.
+    if (!signal?.aborted) recordVenueFailure(AMM_SOURCE, network)
     if (err instanceof HorizonRateLimitError) throw err
     log.error({ pool: pool.id, err }, 'trade ingest error')
   }
@@ -324,16 +397,21 @@ export async function ingestPair(pair: WatchedPair, network: NetworkName = activ
     // The rate-limit path (#348) still throws to back the cycle off, but the
     // AMM did fail for this pair and the aggregate has to know (#329).
     recordSourceFailure(AMM_SOURCE, network, pair.pairKey, err)
+    recordVenueFailure(AMM_SOURCE, network)
     throw err
   }
   if (!fetched.ok) {
     recordSourceFailure(AMM_SOURCE, network, pair.pairKey, fetched.error)
+    if (!signal?.aborted) recordVenueFailure(AMM_SOURCE, network)
     return
   }
   clearSourceFailure(AMM_SOURCE, network, pair.pairKey)
 
   const pools = fetched.data
   log.info({ pair: pair.pairKey, pools: pools.length }, 'found AMM pools')
+  // With pools, the read is complete once their trades have answered too; see
+  // ingestPoolTrades. Without any, this answer was the whole read.
+  if (pools.length === 0) recordVenueReadSuccess(AMM_SOURCE, network)
 
   await Promise.all(
     pools.map(async (pool) => {
@@ -349,18 +427,16 @@ export async function ingestPair(pair: WatchedPair, network: NetworkName = activ
 }
 
 export const ammAdapter: VenueAdapter<any, any> = {
-  name: 'AMM',
-  kind: 'amm',
-  source: 'AMM',
+  name: ammVenueDescription.name,
+  kind: ammVenueDescription.kind,
+  source: ammVenueDescription.source,
   onChain: true,
   sourceTimeCapability: { status: 'provided', semantic: 'ledger_close' },
   classification: 'primary',
   type: 'Liquidity Pool',
   description: 'Stellar native AMM liquidity pools (Horizon)',
 
-  isEnabled(_network: NetworkName): boolean {
-    return true
-  },
+  isEnabled: ammVenueDescription.isEnabled,
 
   getPollIntervalMs(_network: NetworkName): number {
     return config.indexer.pollIntervalMs

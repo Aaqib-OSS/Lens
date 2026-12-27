@@ -10,10 +10,12 @@
  * Issue: #216
  */
 
+import { createHash } from 'node:crypto'
 import { config, activeNetwork, type NetworkName } from '../../config'
 import { createLogger } from '../../logger'
 import type { WatchedPair } from '../../types'
 import type { VenueAdapter, VenuePricePoint } from './types'
+import { kucoinVenueDescription } from './descriptions'
 import type { CexAdapter, CexTicker, CexOrderBook } from '../cex'
 import { registerCexAdapter } from '../cex'
 import {
@@ -23,11 +25,13 @@ import {
   startVenueAdapter,
 } from './runner'
 import { fetchWithTimeout } from '../../fetch'
+import { recordVenueReadSuccess, recordVenueFailure } from '../../venueHeartbeat'
+import { getEnvironment } from '../../environment'
 
 const log = createLogger('ingester:kucoin')
 
-export const KUCOIN_VENUE_NAME = 'KuCoin'
-export const KUCOIN_SOURCE_NAME = 'KuCoin'
+export const KUCOIN_VENUE_NAME = kucoinVenueDescription.name
+export const KUCOIN_SOURCE_NAME = kucoinVenueDescription.source
 export const KUCOIN_DEFAULT_API_URL = 'https://api.kucoin.com'
 
 export function _resetLastPrice(): void {
@@ -49,8 +53,8 @@ export interface KuCoinCredentials {
  * without throwing, disabling the adapter cleanly.
  */
 export function getKuCoinCredentials(): KuCoinCredentials | null {
-  const apiKey = process.env.KUCOIN_API_KEY
-  const apiSecret = process.env.KUCOIN_API_SECRET
+  const apiKey = getEnvironment().KUCOIN_API_KEY
+  const apiSecret = getEnvironment().KUCOIN_API_SECRET
   if (!apiKey || !apiKey.trim()) {
     log.warn('KUCOIN_API_KEY is not configured; skipping KuCoin adapter initialization')
     return null
@@ -62,8 +66,7 @@ export function getKuCoinCredentials(): KuCoinCredentials | null {
 }
 
 export function hasKuCoinCredentials(): boolean {
-  const key = process.env.KUCOIN_API_KEY
-  return Boolean(key && key.trim())
+  return kucoinVenueDescription.isEnabled(activeNetwork)
 }
 
 /**
@@ -113,13 +116,21 @@ export interface KuCoinOrderBookResponse {
   }
 }
 
+/** KuCoin's `code` for an accepted request; a refused one can arrive with HTTP 200. */
+const KUCOIN_OK_CODE = '200000'
+
 /**
  * Fetches the latest ticker from KuCoin Level 1 endpoint.
+ *
+ * `null` means "no price", whatever the reason. The ingester passes
+ * `heartbeatNetwork`, so the reason still reaches the venue's heartbeat (#219):
+ * a pair KuCoin does not list is an answer, a refused or failed request is not.
  */
 export async function fetchKuCoinTicker(
   base: string,
   quote: string,
-  baseUrl: string = KUCOIN_DEFAULT_API_URL
+  baseUrl: string = KUCOIN_DEFAULT_API_URL,
+  heartbeatNetwork?: NetworkName
 ): Promise<CexTicker | null> {
   const creds = getKuCoinCredentials()
   if (!creds) return null
@@ -134,10 +145,15 @@ export async function fetchKuCoinTicker(
     const res = await fetchWithTimeout(url, { headers })
     if (!res.ok) {
       log.warn({ symbol, status: res.status }, 'KuCoin ticker fetch non-ok')
+      if (heartbeatNetwork) recordVenueFailure(KUCOIN_SOURCE_NAME, heartbeatNetwork)
       return null
     }
 
     const json = (await res.json()) as KuCoinTickerResponse
+    if (heartbeatNetwork) {
+      if (json.code !== undefined && json.code !== KUCOIN_OK_CODE) recordVenueFailure(KUCOIN_SOURCE_NAME, heartbeatNetwork)
+      else recordVenueReadSuccess(KUCOIN_SOURCE_NAME, heartbeatNetwork)
+    }
     if (!json.data || !json.data.price) {
       return null
     }
@@ -146,7 +162,7 @@ export async function fetchKuCoinTicker(
     const bid = json.data.bestBid ? parseFloat(json.data.bestBid) : last
     const ask = json.data.bestAsk ? parseFloat(json.data.bestAsk) : last
     const baseVolume = json.data.size ? parseFloat(json.data.size) : 0
-    const timestamp = json.data.time ? new Date(json.data.time) : new Date()
+    const timestamp = json.data.time ? new Date(json.data.time) : null
 
     return {
       pair: `${base.toUpperCase()}/${quote.toUpperCase()}`,
@@ -159,6 +175,7 @@ export async function fetchKuCoinTicker(
     }
   } catch (err) {
     log.error({ symbol, err }, 'failed to fetch KuCoin ticker')
+    if (heartbeatNetwork) recordVenueFailure(KUCOIN_SOURCE_NAME, heartbeatNetwork)
     return null
   }
 }
@@ -219,6 +236,18 @@ export function deriveKuCoinPricePoints(
   if (ticker.last <= 0) return []
 
   const now = new Date()
+  // A ticker is a quote, not a trade: zero volume, and a content-derived
+  // identity so an unchanged quote is absorbed by the unique index.
+  const identity = [
+    pair.pairKey,
+    `${pair.assetA.code}/${pair.assetB.code}`,
+    KUCOIN_SOURCE_NAME,
+    ticker.timestamp ? ticker.timestamp.toISOString() : '',
+    String(ticker.last),
+    String(ticker.bid),
+    String(ticker.ask),
+  ].join('|')
+  const eventId = `kucoin-${createHash('sha256').update(identity).digest('hex')}`
   return [
     {
       network,
@@ -227,12 +256,13 @@ export function deriveKuCoinPricePoints(
       pairKey: pair.pairKey,
       source: KUCOIN_SOURCE_NAME,
       price: ticker.last,
-      baseVolume: ticker.baseVolume,
-      counterVolume: ticker.quoteVolume,
+      baseVolume: 0,
+      counterVolume: 0,
       ledger: 0,
       observedAt: now,
       sourceTime: ticker.timestamp,
-      timestamp: ticker.timestamp,
+      timestamp: ticker.timestamp ?? now,
+      eventId,
     },
   ]
 }
@@ -246,14 +276,14 @@ export async function ingestKuCoinPair(
   const creds = getKuCoinCredentials()
   if (!creds) return
 
-  const ticker = await fetchKuCoinTicker(pair.assetA.code, pair.assetB.code)
+  const ticker = await fetchKuCoinTicker(pair.assetA.code, pair.assetB.code, undefined, network)
   if (!ticker) return
   if (signal?.aborted) return
 
   const points = deriveKuCoinPricePoints(ticker, pair, network)
   if (points.length === 0) return
 
-  await writeVenuePricePoints(KUCOIN_VENUE_NAME, points, pair, network)
+  await writeVenuePricePoints(KUCOIN_VENUE_NAME, points, pair, network, undefined, false)
 }
 
 export interface KuCoinAdapter extends VenueAdapter<WatchedPair, CexTicker>, Omit<CexAdapter, 'source'> {
@@ -262,16 +292,14 @@ export interface KuCoinAdapter extends VenueAdapter<WatchedPair, CexTicker>, Omi
 
 export const kucoinAdapter: KuCoinAdapter = {
   name: KUCOIN_VENUE_NAME,
-  kind: 'orderbook',
+  kind: kucoinVenueDescription.kind,
   source: KUCOIN_SOURCE_NAME,
   sourceTimeCapability: { status: 'provided', semantic: 'exchange_timestamp' },
   classification: 'primary',
   type: 'Order Book',
   description: 'KuCoin centralized spot exchange',
 
-  isEnabled(_network: NetworkName): boolean {
-    return hasKuCoinCredentials()
-  },
+  isEnabled: kucoinVenueDescription.isEnabled,
 
   getPollIntervalMs(_network: NetworkName): number {
     return config.indexer.pollIntervalMs
@@ -292,7 +320,7 @@ export const kucoinAdapter: KuCoinAdapter = {
   },
 
   async write(points: VenuePricePoint[], _target: WatchedPair, pair: WatchedPair, network: NetworkName): Promise<void> {
-    await writeVenuePricePoints(KUCOIN_VENUE_NAME, points, pair, network)
+    await writeVenuePricePoints(KUCOIN_VENUE_NAME, points, pair, network, undefined, false)
   },
 
   async ingestPair(pair: WatchedPair, network: NetworkName, signal?: AbortSignal): Promise<void> {

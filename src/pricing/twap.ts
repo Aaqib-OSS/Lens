@@ -2,6 +2,7 @@ import { pgPool } from '../db'
 import { activeNetwork, config, type NetworkName } from '../config'
 import type { DecimalFormat } from '../utils/decimals'
 import { getOnChainSources } from '../ingest/venues'
+import { getEnvironment } from '../environment'
 
 // ─── TWAP — Time-Weighted Average Price ───────────────────────────────────────
 // Computed by averaging the midpoints of successive price points weighted by
@@ -9,7 +10,7 @@ import { getOnChainSources } from '../ingest/venues'
 // for longer, reducing the impact of brief manipulation spikes.
 
 export interface TWAPResult {
-  twap: number | string
+  twap: number | string | null
   startTime: Date
   endTime: Date
   sampleCount: number
@@ -74,7 +75,7 @@ export function twapCarryInLookbackMinutes(windowMinutes: number): number {
  * resampling over `[windowStart, windowEnd)` in a single forward pass with the carried-in price.
  *
  * The carried-in price is limited by `twapCarryInLookbackMinutes`. With no price in the window
- * and none recent enough to carry in, the result is the empty one: twap 0, sampleCount 0.
+ * and none recent enough to carry in, the result is the empty one: twap null, sampleCount 0, stale true.
  */
 export async function computeTWAP(
   pairKey: string,
@@ -94,7 +95,7 @@ export async function computeTWAP(
   const isString = options?.decimalFormat === 'string'
   const staleThreshold = options?.staleThresholdSeconds
     ?? (config as any).pricing?.staleThresholdSeconds
-    ?? parseInt(process.env.PRICE_STALE_THRESHOLD_SECONDS ?? process.env.STALENESS_BOUND_SECONDS ?? '300', 10)
+    ?? parseInt(getEnvironment().PRICE_STALE_THRESHOLD_SECONDS ?? getEnvironment().STALENESS_BOUND_SECONDS ?? '300', 10)
 
   const carryInMinutes = twapCarryInLookbackMinutes(windowMinutes)
 
@@ -165,7 +166,7 @@ export async function computeTWAP(
   const rows = result.rows.filter((r: any) => r.price != null)
   if (rows.length === 0) {
     return {
-      twap: isString ? '0' : 0,
+      twap: null,
       startTime,
       endTime,
       sampleCount: 0,
@@ -175,7 +176,7 @@ export async function computeTWAP(
       newestInputObservedAt: null,
       inputCount: 0,
       stalenessThresholdSeconds: staleThreshold,
-      stale: false,
+      stale: true,
     }
   }
 
@@ -184,7 +185,8 @@ export async function computeTWAP(
   const newestInputObservedAt = newestTimestamp.toISOString()
   const inputCount = rows.length
   const lastTradeAgeSeconds = Math.floor((windowEndMs - newestTimestamp.getTime()) / 1000)
-  const stale = lastTradeAgeSeconds >= staleThreshold
+  // A carry-in-only window has no in-window observation, regardless of the freshness threshold.
+  const stale = newestTimestamp.getTime() < windowStartMs || lastTradeAgeSeconds >= staleThreshold
 
   // Extract raw prices for outlier rejection
   const rawPrices = rows.map((r: any) => parseFloat(r.price))
@@ -215,7 +217,7 @@ export async function computeTWAP(
     return {
       startTime,
       endTime,
-      twap: isString ? '0' : 0,
+      twap: null,
       sampleCount: rawPrices.length,
       outlierRejected: rejected,
       filterMethod: outlierMethod,
@@ -223,12 +225,12 @@ export async function computeTWAP(
       newestInputObservedAt,
       inputCount,
       stalenessThresholdSeconds: staleThreshold,
-      stale,
+      stale: true,
     }
   }
 
   const carryInFloorMs = windowStartMs - carryInMinutes * 60_000
-  let twap = 0
+  let twap: number | null = null
   let weightedSum = 0
   let totalWeightMs = 0
 
@@ -317,7 +319,7 @@ export async function computeTWAP(
   }
 
   return {
-    twap: isString ? (exactTwap ?? String(twap)) : twap,
+    twap: twap === null ? null : isString ? (exactTwap ?? String(twap)) : twap,
     startTime,
     endTime,
     sampleCount: rawPrices.length,
@@ -327,7 +329,7 @@ export async function computeTWAP(
     newestInputObservedAt,
     inputCount,
     stalenessThresholdSeconds: staleThreshold,
-    stale,
+    stale: twap === null || stale,
   }
 }
 
@@ -358,7 +360,7 @@ export async function computeVWAP(
   const isString = options?.decimalFormat === 'string'
   const staleThreshold = options?.staleThresholdSeconds
     ?? (config as any).pricing?.staleThresholdSeconds
-    ?? parseInt(process.env.PRICE_STALE_THRESHOLD_SECONDS ?? process.env.STALENESS_BOUND_SECONDS ?? '300', 10)
+    ?? parseInt(getEnvironment().PRICE_STALE_THRESHOLD_SECONDS ?? getEnvironment().STALENESS_BOUND_SECONDS ?? '300', 10)
 
   let query: string
   let params: any[]

@@ -88,6 +88,8 @@ npx @modelcontextprotocol/inspector npm run mcp:server
 | Coinbase | `coinbase_cex` | Order Book | Coinbase Exchange centralized spot exchange (public ticker, no API key); off unless enabled per network |
 <!-- VENUES:END -->
 
+Coinbase prices Circle USDC from Coinbase's USD order book.
+
 ## Endpoints
 
 ### REST
@@ -180,7 +182,7 @@ the committed table differs from a fresh generation.
 | Over the past week, which oracle tracked the market most closely? | `GET /v1/compare/:asset/summary` | `GET /compare/XLM/summary?window=7d&network=testnet` |
 | How has the gap between an oracle and the market moved over time? | `GET /v1/compare/:asset/history` | `GET /compare/XLM/history?window=7d&network=testnet` |
 | What is the weighted price of a custom portfolio basket of assets? | `GET /v1/basket` | `GET /basket?asset=XLM&asset=USDC&weight=0.6&weight=0.4&network=testnet` |
-| Do these assets move together, or are they genuinely diversified? | `GET /v1/correlation` | `GET /correlation?asset=XLM&asset=USDC&window=30d&network=testnet` |
+| Do these assets move together, or are they genuinely diversified? | `GET /v1/correlation` | `GET /correlation?assets=XLM,EURC&quote=USDC&window=30d&network=testnet` |
 | Which pairs disagree most across venues right now? | `GET /v1/dispersion` | `GET /dispersion?network=testnet` |
 | The venues disagree on this pair — which one is the outlier? | `GET /v1/dispersion/:assetA/:assetB` | `GET /dispersion/XLM/USDC?network=mainnet` |
 | Is this pair trading above or below the centralised exchanges? | `GET /v1/premium/:assetA/:assetB` | `GET /premium/XLM/USDC?network=testnet` |
@@ -404,6 +406,8 @@ Pool utilisation and exhaustion metrics are exposed on `GET /metrics`:
 - `db_pool_connections_idle`: Number of idle connections ready in pool.
 - `db_pool_connections_waiting`: Requests queued waiting for an available connection.
 - `db_pool_exhaustion_errors_total`: Counter incremented whenever connection acquisition times out. Requests encountering pool exhaustion fail with an explicit `503 Service Unavailable` (`DB_POOL_EXHAUSTED`) rather than generic latency or unhandled timeouts.
+- `db_query_timeouts_total{kind}`: Statements Postgres cancelled at `DB_STATEMENT_TIMEOUT_MS` (`kind="statement"`) and sessions it ended at `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` (`kind="idle_in_transaction"`). A request whose query is cancelled fails with `503` (`DB_QUERY_TIMEOUT`).
+- `db_statement_timeout_seconds`: The statement limit new pool connections ask for; `0` means none (turned off, or a pooler refused it). Behaviour through a pooler is in `docs/RUNBOOK.md` → "Query time limits".
 
 ### GraphQL Subscriptions (live prices)
 
@@ -500,8 +504,10 @@ When multiple venues quote the same pair, their prices naturally diverge due to 
 | `lens_list_pairs` | Lists the pairs watched on one network, one bounded page at a time, each with its latest price and the issuer of both assets in full. | No |
 | `lens_get_pools` | Lists AMM pools with their newest reserves, spot price and fee — how much liquidity stands behind a pair. | No |
 | `lens_screen_pairs` | Ranks watched pairs by volume, 24h change, price or liquidity, with the same filters as `GET /screener`. | No |
+| `lens_get_volumes` | Reports how much of a given asset traded across all venues over a time window, with a per-venue breakdown and HHI concentration. Equivalent to `GET /volumes/:asset`. | No |
+| `lens_get_spreads` | Reports the bid/ask spread (price dispersion) per venue and pair for a given asset, tightest first. Equivalent to `GET /spreads/:asset`. | No |
 
-`payment_budget` appears whenever a spend budget is configured, which the example always sets, and `lens_get_price` only where the server can reach Lens's own price data. The three data tools follow the same rule: they are advertised only where the host supplies Lens's data, and each one runs the very function its REST route runs, so a page over MCP is the same rows and cursor as a page over HTTP. `lens_quote` follows it on the pricing side: it is advertised only where the host can read Lens's markets, and its three legs are the very calls `GET /price/:assetA/:assetB/route`, `GET /price/:assetA/:assetB/depth` and `GET /impact/:assetA/:assetB` make, so one quote over MCP is the same route, depth and impact the three HTTP requests return — at the order size the caller names instead of a fixed 1000. A leg that cannot price the order arrives as a qualified part of the answer (`depth.status: "unavailable"` with its reason, or `impact: null`), never as a zero and never as a failed call; only a read that outright fails answers `ERR_SERVICE_UNREACHABLE`, which means retry. Every one of them is served over **either** transport, and the tool list, schemas and error codes are identical whichever you pick. Which transport runs is selected by configuration; **stdio is the default**, so an existing setup needs no changes.
+`payment_budget` appears whenever a spend budget is configured, which the example always sets, and `lens_get_price` only where the server can reach Lens's own price data. The three data tools follow the same rule: they are advertised only where the host supplies Lens's data, and each one runs the very function its REST route runs, so a page over MCP is the same rows and cursor as a page over HTTP. `lens_quote` follows it on the pricing side: it is advertised only where the host can read Lens's markets, and its three legs are the very calls `GET /price/:assetA/:assetB/route`, `GET /price/:assetA/:assetB/depth` and `GET /impact/:assetA/:assetB` make, so one quote over MCP is the same route, depth and impact the three HTTP requests return — at the order size the caller names instead of a fixed 1000. A leg that cannot price the order arrives as a qualified part of the answer (`depth.status: "unavailable"` with its reason, or `impact: null`), never as a zero and never as a failed call; only a read that outright fails answers `ERR_SERVICE_UNREACHABLE`, which means retry. `lens_get_volumes` and `lens_get_spreads` follow it too: they are advertised only where the host supplies Lens's market data, and they take a bare asset code, exactly like the two REST routes behind them. Every one of them is served over **either** transport, and the tool list, schemas and error codes are identical whichever you pick. Which transport runs is selected by configuration; **stdio is the default**, so an existing setup needs no changes.
 
 **⚠️ Warning:** the mainnet key signs with real XLM. Read the configuration,
 spending warning, and worked example before running.
@@ -669,7 +675,8 @@ Every venue adapter explicitly declares its `sourceTimeCapability`:
 | **AMM (Snapshots)** | `unavailable` | - | State snapshot; `source_time` is `null`. |
 | **Soroswap AMM** | `unavailable` | - | Contract simulation; `source_time` is `null` (never backfilled with wall-clock). |
 | **Aquarius AMM** | `unavailable` | - | API state snapshot; `source_time` is `null` (never backfilled with wall-clock). |
-| **CEX Adapters** | `provided` | `exchange_timestamp` | Exchange-reported trade/ticker timestamp. |
+| **KuCoin / Coinbase** | `provided` | `exchange_timestamp` | Exchange-reported trade/ticker timestamp. |
+| **Gate.io** | `unavailable` | - | Ticker endpoint returns no time; `source_time` is `null` (never fabricated). |
 
 ### Bucketing Rationale
 
@@ -865,7 +872,7 @@ Pack and install `@divinity-labs/lens-client` from the repo (see
 
 ```bash
 npm run client:build
-npm --prefix clients/typescript pack
+(cd clients/typescript && npm pack)
 # In your application project:
 npm install /path/to/divinity-labs-lens-client-0.2.0.tgz
 ```
@@ -1104,6 +1111,8 @@ npm run backfill -- --source SDEX --pair XLM/USDC --start 2026-10-15T00:00:00Z -
 - **History Support:**
   - `SDEX` and `AMM`: Supported via Horizon historical trade paging. Refetched points are written through the same idempotent `upsertPricePoints` path as live ingestion. Gaps are marked `filled`.
   - `soroswap_amm` and `aquarius_amm`: State-only venues that do not retain historical trade logs. Attempting to backfill them cleanly marks the gap as `permanent` and exits without error.
+- **Paging Starts At The Window:** A run does not begin at the start of the pair's history. Lens binary-searches Horizon's ledger endpoint for the ledger that closed at `--start` (about 26 requests, whatever the pair's age) and starts from that ledger's first paging token, minus `--lookback-ledgers` ledgers so a trade in the same ledger as the window boundary is still read. Trades outside `[start, end]` are filtered out, so the lookback costs requests, not correctness. Every ledger and trade request goes through the same 429 retry policy as live ingestion.
+- **Bounded And Paced:** `--max-pages` (default 500) caps the run; hitting it stops with a message naming the cursor it stopped at and exits non-zero, rather than paging forever. `--page-delay-ms` (default 250) pauses between pages, and each page prints a progress line with the pages, trades, points, and next cursor, so a slow run is distinguishable from a stuck one. Set `BACKFILL_MAX_PAGES`, `BACKFILL_PAGE_DELAY_MS`, `BACKFILL_PAGE_SIZE`, and `BACKFILL_LOOKBACK_LEDGERS` in the environment for the same knobs without flags.
 - **Idempotent Re-runs:** Running the same backfill range a second time produces 0 duplicate records and leaves the gap marked `filled`.
 
 ### 3. Incomplete Window Declarations in API Responses

@@ -37,7 +37,8 @@ const { decimalTestPairs } = vi.hoisted(() => ({
   ],
 }))
 
-vi.mock('../src/config', () => ({
+vi.mock('../src/config', async () => ({
+  ...(await vi.importActual<typeof import('../src/config')>('../src/config')),
   config: {
     pairs: decimalTestPairs,
     cache: { priceTtl: 10 },
@@ -106,13 +107,13 @@ describe('Issue #248: Decimal values cross API boundary as JSON numbers', () => 
       if (sql.includes('AVG(spot_price::numeric) AS amm_price')) {
         return { rows: [{ amm_price: '0' }] }
       }
-      if (sql.includes('MAX(timestamp) as last_trade')) {
+      if (sql.includes('as last_trade')) {
         return { rows: [{ last_trade: new Date() }] }
       }
       if (sql.includes('GROUP BY source')) {
         return { rows: [{ source: 'SDEX', vol: '150.5' }] }
       }
-      if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) {
+      if (sql.includes('COUNT(DISTINCT source')) {
         return { rows: [{ sources: '2' }] }
       }
       return { rows: [] }
@@ -142,13 +143,13 @@ describe('Issue #248: Decimal values cross API boundary as JSON numbers', () => 
       if (sql.includes('AVG(spot_price::numeric) AS amm_price')) {
         return { rows: [{ amm_price: '0.000000000000000000' }] }
       }
-      if (sql.includes('MAX(timestamp) as last_trade')) {
+      if (sql.includes('as last_trade')) {
         return { rows: [{ last_trade: new Date() }] }
       }
       if (sql.includes('GROUP BY source')) {
         return { rows: [{ source: 'SDEX', vol: '500.123456789012345678' }] }
       }
-      if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) {
+      if (sql.includes('COUNT(DISTINCT source')) {
         return { rows: [{ sources: '3' }] }
       }
       return { rows: [] }
@@ -185,13 +186,13 @@ describe('Issue #248: Decimal values cross API boundary as JSON numbers', () => 
       if (sql.includes('AVG(spot_price::numeric) AS amm_price')) {
         return { rows: [{ amm_price: '0' }] }
       }
-      if (sql.includes('MAX(timestamp) as last_trade')) {
+      if (sql.includes('as last_trade')) {
         return { rows: [{ last_trade: new Date() }] }
       }
       if (sql.includes('GROUP BY source')) {
         return { rows: [{ source: 'SDEX', vol: '100' }] }
       }
-      if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) {
+      if (sql.includes('COUNT(DISTINCT source')) {
         return { rows: [{ sources: '1' }] }
       }
       return { rows: [] }
@@ -219,13 +220,13 @@ describe('Issue #248: Decimal values cross API boundary as JSON numbers', () => 
       if (sql.includes('AVG(spot_price::numeric) AS amm_price')) {
         return { rows: [{ amm_price: '0' }] }
       }
-      if (sql.includes('MAX(timestamp) as last_trade')) {
+      if (sql.includes('as last_trade')) {
         return { rows: [{ last_trade: new Date() }] }
       }
       if (sql.includes('GROUP BY source')) {
         return { rows: [{ source: 'SDEX', vol: '100' }] }
       }
-      if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) {
+      if (sql.includes('COUNT(DISTINCT source')) {
         return { rows: [{ sources: '1' }] }
       }
       return { rows: [] }
@@ -250,13 +251,13 @@ describe('Issue #248: Decimal values cross API boundary as JSON numbers', () => 
       if (sql.includes('AVG(spot_price::numeric) AS amm_price')) {
         return { rows: [{ amm_price: '0' }] }
       }
-      if (sql.includes('MAX(timestamp) as last_trade')) {
+      if (sql.includes('as last_trade')) {
         return { rows: [{ last_trade: new Date() }] }
       }
       if (sql.includes('GROUP BY source')) {
         return { rows: [{ source: 'SDEX', vol: '100' }] }
       }
-      if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) {
+      if (sql.includes('COUNT(DISTINCT source')) {
         return { rows: [{ sources: '1' }] }
       }
       return { rows: [] }
@@ -389,7 +390,7 @@ describe('Issue #248: Decimal values cross API boundary as JSON numbers', () => 
       if (sql.includes('AVG(spot_price::numeric) AS amm_price')) {
         return { rows: [{ amm_price: '0.000000000000000000' }] }
       }
-      if (sql.includes('MAX(timestamp) as last_trade')) {
+      if (sql.includes('as last_trade')) {
         return { rows: [{ last_trade: new Date() }] }
       }
       if (sql.includes('GROUP BY source')) {
@@ -410,7 +411,7 @@ describe('Issue #248: Decimal values cross API boundary as JSON numbers', () => 
           ],
         }
       }
-      if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) {
+      if (sql.includes('COUNT(DISTINCT source')) {
         return { rows: [{ sources: '2' }] }
       }
       return { rows: [] }

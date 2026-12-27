@@ -32,6 +32,7 @@ vi.mock('../db', () => ({
 }))
 
 import { prisma } from '../db'
+import { legacyReadPriceAccess } from '../api/legacyAccess'
 import {
   registerApiKeyAuth,
   registerAdminAuth,
@@ -49,6 +50,7 @@ import {
   DEFAULT_KEY_LAST_USED_THROTTLE_SECONDS,
 } from '../api/auth'
 import { registerAdminRoutes, generateApiKey, generateAdminCredential } from '../api/admin'
+import { resetAdminAuthFailureThrottle, shouldRecordAdminAuthFailure } from '../api/audit'
 import {
   register,
   api_key_auth_failures_total,
@@ -99,6 +101,7 @@ beforeEach(() => {
   // The lastUsedAt throttle is module-level state keyed by id; without this a
   // window claimed in one test silently throttles the next one's write.
   resetApiKeyLastUsedThrottle()
+  resetAdminAuthFailureThrottle()
   mockFindUnique.mockReset()
   mockFindMany.mockReset()
   mockCount.mockReset()
@@ -949,7 +952,6 @@ describe('named admin credentials', () => {
       const req = { headers: { authorization: 'Bearer admin_credential' } } as any
       expect(await resolveAdminIdentity(req)).toBeNull()
     })
-
     it('returns null, and records nothing, when no credential is supplied', async () => {
       expect(await resolveAdminIdentity({ headers: {} } as any)).toBeNull()
       expect(mockAuditLogCreate).not.toHaveBeenCalled()
@@ -982,6 +984,52 @@ describe('named admin credentials', () => {
       mockAuditLogCreate.mockRejectedValue(new Error('audit table missing'))
       const req = { headers: { authorization: 'Bearer wrong-token' } } as any
       expect(await resolveAdminIdentity(req)).toBeNull()
+    })
+
+    it('throttles admin_auth_failed audit rows per source IP so floods cannot grow the table unboundedly', async () => {
+      vi.stubEnv('AUDIT_AUTH_FAIL_MAX_PER_IP_PER_MIN', '2')
+      vi.stubEnv('AUDIT_AUTH_FAIL_MAX_PER_MIN', '10')
+      mockAuditLogCreate.mockResolvedValue({ id: 'audit-1' })
+
+      const reqA = { headers: { authorization: 'Bearer wrong-token' }, ip: '203.0.113.10' } as any
+      const reqB = { headers: { authorization: 'Bearer wrong-token' }, ip: '203.0.113.11' } as any
+
+      for (let i = 0; i < 5; i++) {
+        expect(await resolveAdminIdentity(reqA)).toBeNull()
+      }
+      // Only the first 2 failures from IP A write a row.
+      expect(mockAuditLogCreate).toHaveBeenCalledTimes(2)
+
+      // Another IP still gets its own per-IP allowance within the global cap.
+      expect(await resolveAdminIdentity(reqB)).toBeNull()
+      expect(mockAuditLogCreate).toHaveBeenCalledTimes(3)
+    })
+
+    it('caps total admin_auth_failed audit rows globally across distinct IPs', async () => {
+      vi.stubEnv('AUDIT_AUTH_FAIL_MAX_PER_IP_PER_MIN', '5')
+      vi.stubEnv('AUDIT_AUTH_FAIL_MAX_PER_MIN', '3')
+      mockAuditLogCreate.mockResolvedValue({ id: 'audit-1' })
+
+      for (let i = 0; i < 6; i++) {
+        const req = { headers: { authorization: 'Bearer wrong-token' }, ip: `198.51.100.${i + 1}` } as any
+        expect(await resolveAdminIdentity(req)).toBeNull()
+      }
+      expect(mockAuditLogCreate).toHaveBeenCalledTimes(3)
+    })
+
+    it('suppresses admin_auth_failed rows completely when the cap is set to 0', async () => {
+      vi.stubEnv('AUDIT_AUTH_FAIL_MAX_PER_IP_PER_MIN', '0')
+      const req = { headers: { authorization: 'Bearer wrong-token' }, ip: '203.0.113.10' } as any
+      expect(await resolveAdminIdentity(req)).toBeNull()
+      expect(mockAuditLogCreate).not.toHaveBeenCalled()
+    })
+
+    it('allows failed-auth audit recording again once the 1-minute window elapses', () => {
+      vi.stubEnv('AUDIT_AUTH_FAIL_MAX_PER_IP_PER_MIN', '1')
+      const t0 = 1_700_000_000_000
+      expect(shouldRecordAdminAuthFailure('203.0.113.10', t0)).toBe(true)
+      expect(shouldRecordAdminAuthFailure('203.0.113.10', t0 + 10_000)).toBe(false)
+      expect(shouldRecordAdminAuthFailure('203.0.113.10', t0 + 60_000)).toBe(true)
     })
   })
 })
@@ -1122,6 +1170,75 @@ describe('admin credential, attribution and audit endpoints', () => {
     })
   })
 
+  it('logs an audit event when creating an admin credential without recording any secret', async () => {
+    mockAdminCreate.mockImplementation(async ({ data }: any) => ({ id: 'admin-new', createdAt: new Date(), ...data }))
+    const app = await buildAdminApp()
+    const res = await app.inject({
+      method: 'POST', url: '/admin/credentials', headers: legacyHeaders, payload: { name: 'bob' },
+    })
+    expect(res.statusCode).toBe(201)
+    const { credential } = res.json()
+    expect(mockAuditLogCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        action: 'admin_credential_created',
+        targetKeyId: 'admin-new',
+        adminId: 'legacy',
+        adminName: 'legacy-admin',
+        details: { name: 'bob' },
+      }),
+    })
+    const serialized = JSON.stringify(mockAuditLogCreate.mock.calls[0][0])
+    expect(serialized).not.toContain(credential)
+    expect(serialized).not.toContain(sha256(credential))
+    expect(serialized).not.toContain('admin-secret')
+  })
+
+  it('logs an audit event when revoking an admin credential and skips already-revoked credentials', async () => {
+    mockAdminFindUnique.mockResolvedValueOnce({ id: 'admin-2', name: 'bob', revokedAt: null })
+    mockAdminUpdate.mockResolvedValue({ id: 'admin-2', name: 'bob', revokedAt: new Date() })
+    const app = await buildAdminApp()
+    const res = await app.inject({ method: 'DELETE', url: '/admin/credentials/admin-2', headers: legacyHeaders })
+    expect(res.statusCode).toBe(200)
+    expect(mockAuditLogCreate).toHaveBeenCalledTimes(1)
+    expect(mockAuditLogCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        action: 'admin_credential_revoked',
+        targetKeyId: 'admin-2',
+        adminId: 'legacy',
+        adminName: 'legacy-admin',
+        details: { name: 'bob' },
+      }),
+    })
+
+    // Revoking an already-revoked credential does not write a second audit row.
+    mockAdminFindUnique.mockResolvedValueOnce({ id: 'admin-2', name: 'bob', revokedAt: new Date() })
+    const second = await app.inject({ method: 'DELETE', url: '/admin/credentials/admin-2', headers: legacyHeaders })
+    expect(second.statusCode).toBe(200)
+    expect(second.json()).toMatchObject({ id: 'admin-2', revoked: true, alreadyRevoked: true })
+    expect(mockAuditLogCreate).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not throttle authenticated admin actions even when failed-auth writes are saturated', async () => {
+    vi.stubEnv('AUDIT_AUTH_FAIL_MAX_PER_IP_PER_MIN', '1')
+    vi.stubEnv('AUDIT_AUTH_FAIL_MAX_PER_MIN', '1')
+    mockAuditLogCreate.mockResolvedValue({ id: 'audit-1' })
+    echoCreate()
+    const app = await buildAdminApp()
+
+    // Saturate failed-auth audit cap with invalid tokens.
+    await app.inject({ method: 'GET', url: '/admin/audit', headers: { 'x-admin-token': 'bad-1' } })
+    await app.inject({ method: 'GET', url: '/admin/audit', headers: { 'x-admin-token': 'bad-2' } })
+    expect(mockAuditLogCreate).toHaveBeenCalledTimes(1)
+
+    // Authenticated key creation is still audited.
+    const res = await app.inject({ method: 'POST', url: '/admin/keys', headers: legacyHeaders, payload: { label: 'acme' } })
+    expect(res.statusCode).toBe(201)
+    expect(mockAuditLogCreate).toHaveBeenCalledTimes(2)
+    expect(mockAuditLogCreate).toHaveBeenLastCalledWith({
+      data: expect.objectContaining({ action: 'key_created', targetKeyId: 'new-id' }),
+    })
+  })
+
   it('logs an audit event on key revocation', async () => {
     mockFindUnique.mockResolvedValue({ id: 'key-1', hash: 'h', revokedAt: null, label: 'acme' })
     mockUpdate.mockResolvedValue({ id: 'key-1', revokedAt: new Date() })
@@ -1194,15 +1311,24 @@ describe('admin credential, attribution and audit endpoints', () => {
       expect(expires).toBeLessThanOrEqual(Date.now() + 30 * 86_400_000)
     })
 
-    it('defaults to a 365-day lifetime when the variable is unset', async () => {
-      vi.stubEnv('API_KEY_DEFAULT_LIFETIME_DAYS', undefined as unknown as string)
-      delete process.env.API_KEY_DEFAULT_LIFETIME_DAYS
+    it('sets no expiry when the variable is unset', async () => {
+      vi.stubEnv('API_KEY_DEFAULT_LIFETIME_DAYS', undefined)
       echoCreate()
       const app = await buildAdminApp()
       const res = await app.inject({ method: 'POST', url: '/admin/keys', headers: legacyHeaders, payload: { label: 'acme' } })
-      const days = (new Date(res.json().expiresAt).getTime() - Date.now()) / 86_400_000
-      expect(days).toBeGreaterThan(364.9)
-      expect(days).toBeLessThanOrEqual(365)
+      expect(res.statusCode).toBe(201)
+      expect(mockCreate.mock.calls[0][0].data.expiresAt).toBeUndefined()
+    })
+
+    it('creates no key when the default lifetime is not a whole number', async () => {
+      echoCreate()
+      const app = await buildAdminApp()
+      for (const bad of ['30d', '-1', '1.5']) {
+        vi.stubEnv('API_KEY_DEFAULT_LIFETIME_DAYS', bad)
+        const res = await app.inject({ method: 'POST', url: '/admin/keys', headers: legacyHeaders, payload: { label: 'acme' } })
+        expect(res.statusCode).toBe(500)
+      }
+      expect(mockCreate).not.toHaveBeenCalled()
     })
 
     it('mints a non-expiring key when the default lifetime is 0', async () => {
@@ -1456,5 +1582,54 @@ describe('lastUsedAt recording & throttling', () => {
     expect(res.statusCode).toBe(200)
     expect(res.json()).toEqual({ ok: true })
     expect(mockUpdate).toHaveBeenCalledTimes(1)
+  })
+})
+
+
+describe('Legacy read scope rollout (#626)', () => {
+  it('keeps API-key authentication without adding a scope by default', () => {
+    expect(legacyReadPriceAccess({})).toEqual({ auth: 'api-key' })
+    expect(legacyReadPriceAccess({ LEGACY_READ_PRICES_SCOPE: 'false' })).toEqual({ auth: 'api-key' })
+  })
+
+  it('refuses to enable the rollout with the API-key hook disabled', () => {
+    expect(() => legacyReadPriceAccess({
+      LEGACY_READ_PRICES_SCOPE: 'true', REQUIRE_API_KEY: 'false',
+    })).toThrow(/REQUIRE_API_KEY/)
+  })
+
+  it('enforces the read scope only after the cutover and preserves wildcard and empty scopes', async () => {
+    const app = Fastify()
+    await app.register(registerApiKeyAuth)
+    app.get('/legacy-read', { config: legacyReadPriceAccess({}) }, async () => ({ ok: true }))
+    app.get('/scoped-read', { config: legacyReadPriceAccess({ LEGACY_READ_PRICES_SCOPE: 'true' }) }, async () => ({ ok: true }))
+    const keys = [
+      { token: 'lens_history_only', scopes: ['read:history'], scopedStatus: 403 },
+      { token: 'lens_prices', scopes: ['read:prices'], scopedStatus: 200 },
+      { token: 'lens_wildcard', scopes: ['*'], scopedStatus: 200 },
+      { token: 'lens_legacy', scopes: [], scopedStatus: 200 },
+    ]
+    mockFindUnique.mockImplementation(({ where }: any) => {
+      const key = keys.find(k => hashApiKey(k.token) === where.hash)
+      return Promise.resolve(key ? {
+        id: key.token, label: 'fixture', ratePerMin: 60, ratePerDay: 0,
+        revokedAt: null, expiresAt: null, scopes: key.scopes,
+      } : null)
+    })
+    mockUpdate.mockResolvedValue({})
+    try {
+      for (const url of ['/legacy-read', '/scoped-read']) {
+        expect((await app.inject({ method: 'GET', url })).statusCode).toBe(401)
+      }
+      for (const key of keys) {
+        const headers = { authorization: `Bearer ${key.token}` }
+        expect((await app.inject({ method: 'GET', url: '/legacy-read', headers })).statusCode).toBe(200)
+        const result = await app.inject({ method: 'GET', url: '/scoped-read', headers })
+        expect(result.statusCode).toBe(key.scopedStatus)
+        if (key.scopedStatus === 403) expect(result.json().requiredScope).toBe('read:prices')
+      }
+    } finally {
+      await app.close()
+    }
   })
 })

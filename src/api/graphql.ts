@@ -19,6 +19,8 @@ import { getBestRoute } from '../aggregator/bestRoute'
 import { pgPool } from '../db'
 import { config, activeNetwork, getNetworkConfig, type NetworkName } from '../config'
 import { parseAssetStr, getActivePairs } from '../pairsRegistry'
+// The one issuer-aware resolver, shared with REST (src/api/rest.ts).
+import { findWatchedPair as findPair } from '../utils/watchedPair'
 import { reflectorOracleAdapter } from '../ingest/oracles/reflector'
 import type { OracleAdapter } from '../ingest/oracles/adapter'
 import { compareOracles } from '../services/oracleComparison'
@@ -33,13 +35,18 @@ import {
   SCREENER_MAX_LIMIT,
 } from '../services/screener'
 import { computeVolumes, VolumesInputError } from '../routes/volumes'
+import { computeCurrentTvl, computeTvlHistory } from '../routes/tvl'
 import { isAggregatorVenue } from '../ingest/venues'
 import { computeSpreads, SpreadsInputError } from '../routes/spreads'
 import { priceEmitter, PRICE_PUBLISHED, type PricePublishedEvent } from '../events'
 import { HISTORY_INTERVAL_SECONDS, MAX_HISTORY_POINTS } from './history'
-import { getMaxGraphQLQueryDepth, queryDepthValidationRules } from './queryDepth'
+import { getMaxGraphQLQueryDepth, queryDepthValidationRules, costlyRootFieldValidationRules } from './queryDepth'
+import { findPair as resolveWatchedPair } from './pairLookup'
+import { getDepth, getImpact } from '../pricing/depth'
+import { computeBook, parseBookQuery, BookInputError } from '../routes/book'
 import { formatPrice, formatVolume } from '../pricing/precision'
 import type { WatchedPair } from '../types'
+import { getEnvironment } from '../environment'
 
 const WINDOW_SECONDS: Record<string, number> = {
   ...HISTORY_INTERVAL_SECONDS,
@@ -152,6 +159,8 @@ export const schema = `
     sources: Int!
     confidence: String!
     lastTradeAgeSeconds: Int
+    """On-chain venues left out because their last read failed."""
+    excludedVenues: [String!]!
   }
 
   type RouteInfo {
@@ -364,6 +373,241 @@ export const schema = `
     tightest: VenueQuote
   }
 
+  """One price level of a depth answer: quote units per base unit."""
+  type DepthLevel {
+    price: Float!
+    size: Float!
+  }
+
+  """A pool that could not be used to price a trade, and why."""
+  type ExcludedPool {
+    poolId: String!
+    reason: String!
+  }
+
+  """The pool a depth answer was priced from, and when its inputs were read."""
+  type DepthPool {
+    poolId: String!
+    feeBp: Int!
+    feeReadAt: String!
+    reservesObservedAt: String!
+  }
+
+  """
+  What a trade of a given size would cost on the AMM.
+
+  status discriminates two arms, mirroring REST GET /price/:assetA/:assetB/depth
+  and the two arms of DepthOutcome. When it is "unavailable", every numeric
+  field is null and reason plus excludedPools say why. There is no zeroed
+  fallback: a genuine price of zero and "no pool could price this" are
+  different answers, and reporting the second as the first is the bug #219 is
+  about.
+
+  A priced answer carries asks and bids around the pool mid, the pool it was
+  priced from, and the pools that were excluded with their reasons.
+  """
+  type DepthResult {
+    status: String!
+    network: String!
+    pairKey: String!
+    assetA: String!
+    assetB: String!
+    spotPrice: Float
+    executionPrice: Float
+    slippagePct: Float
+    """Levels around the mid. Null on an unavailable answer, which has no levels."""
+    asks: [DepthLevel!]
+    bids: [DepthLevel!]
+    source: String
+    pool: DepthPool
+    reason: String
+    excludedPools: [ExcludedPool!]!
+  }
+
+  """One rung of the price-impact ladder."""
+  type ImpactPoint {
+    size: Float!
+    output: Float!
+    executionPrice: Float!
+    slippagePct: Float!
+  }
+
+  """The size at which a slippage threshold is crossed."""
+  type ImpactThreshold {
+    thresholdPct: Float!
+    crossed: Boolean!
+    """Input size at which this threshold is crossed; null when it never is."""
+    size: Float
+  }
+
+  """
+  Price impact for a pair: the same figures as REST GET /impact/:assetA/:assetB.
+
+  status is "ok" when the pool can absorb at least the smallest standard trade
+  size, and "insufficient_liquidity" otherwise. In that second arm the ladder is
+  empty and no threshold is crossed; no point is fabricated.
+  """
+  type ImpactResult {
+    status: String!
+    assetA: String!
+    assetB: String!
+    pairKey: String!
+    network: String!
+    spotPrice: Float!
+    availableLiquidity: Float!
+    smallestSize: Float!
+    ladder: [ImpactPoint!]!
+    thresholds: [ImpactThreshold!]!
+    source: String!
+  }
+
+  """One aggregated price level of the merged order book."""
+  type BookLevel {
+    price: Float!
+    size: Float!
+    cumulativeSize: Float!
+    venues: [String!]!
+    synthetic: Boolean!
+    sampleCount: Int!
+  }
+
+  """One venue's contribution to the order book, and its freshness."""
+  type BookSource {
+    venue: String!
+    """available, no_liquidity or unavailable."""
+    status: String!
+    sampleCount: Int!
+    observedAt: String
+    dataAgeSeconds: Float
+    truncated: Boolean!
+  }
+
+  """
+  The SDEX order book merged with synthetic AMM levels: the same body as REST
+  GET /book/:assetA/:assetB, produced by the same function. The REST payload's
+  provenance object is flattened here (sampledAt, sampleCount, venues) so the
+  query stays within the schema's depth limit.
+
+  status is one of ok, partial, no_liquidity, no_levels_in_range or unavailable.
+  """
+  type OrderBook {
+    assetA: String!
+    assetB: String!
+    pairKey: String!
+    network: String!
+    spotPrice: Float
+    spotSource: String
+    depth: Float!
+    step: Float!
+    status: String!
+    asks: [BookLevel!]!
+    bids: [BookLevel!]!
+    """When the book was assembled (REST provenance.sampledAt)."""
+    sampledAt: String!
+    """Rows read across both venues (REST provenance.sampleCount)."""
+    sampleCount: Int!
+    """Per-venue freshness (REST provenance.venues)."""
+    venues: [BookSource!]!
+  }
+
+  """
+  One venue's slice of total value locked, with the venue name as a field —
+  REST's \`venues\` map as a typed list.
+
+  \`tvlUsd\` is the venue's priced TVL; a venue whose pools are all unpriced has
+  \`tvlUsd\` of \`"0"\` while \`unpricedPoolCount\` explains why. Monetary figures
+  are decimal strings, not \`Float\`, so no additional precision is lost at the
+  GraphQL edge.
+  """
+  type TvlVenue {
+    venue: String!
+    tvlUsd: String!
+    poolCount: Int!
+    pricedPoolCount: Int!
+    unpricedPoolCount: Int!
+  }
+
+  """
+  One asset's share of TVL, with the normalized asset code as a field — REST's
+  \`byAsset\` map as a typed list.
+
+  \`amount\` is in the asset's own units; \`priceUsd\` and \`tvlUsd\` are null when
+  the asset has no USD price, and \`priced\` says which case applies. Monetary
+  figures are decimal strings, not \`Float\`.
+  """
+  type TvlAsset {
+    asset: String!
+    amount: String!
+    priceUsd: String
+    priceSource: String
+    tvlUsd: String
+    priced: Boolean!
+  }
+
+  """
+  One liquidity pool's TVL breakdown.
+
+  \`tvlUsd\` is null when the pool is unpriced; it is never reported as zero.
+  REST nests the two price sources under \`valuationSources.assetA\` /
+  \`valuationSources.assetB\`; here they are flattened onto the pool so a
+  selection stays within the query-depth limit. Monetary values are decimal
+  strings, not \`Float\`.
+  """
+  type TvlPool {
+    poolId: String!
+    venue: String!
+    pairKey: String!
+    assetA: String!
+    assetB: String!
+    reserveA: String!
+    reserveB: String!
+    priced: Boolean!
+    tvlUsd: String
+    assetAPrice: String
+    assetAPriceSource: String
+    assetAPriceTimestamp: String
+    assetBPrice: String
+    assetBPriceSource: String
+    assetBPriceTimestamp: String
+  }
+
+  """
+  Current total value locked: the same figures as REST GET /tvl, with the
+  \`venues\` and \`byAsset\` maps converted to typed lists.
+
+  Every monetary field (\`totalTvlUsd\`, venue/asset \`tvlUsd\`, \`amount\`, prices
+  and reserves) is a decimal \`String\`, preserving the value the REST
+  computation produced without narrowing it through a GraphQL \`Float\`.
+  """
+  type TvlResponse {
+    network: String!
+    totalTvlUsd: String!
+    unpricedPoolsCount: Int!
+    pricedPoolsCount: Int!
+    venues: [TvlVenue!]!
+    byAsset: [TvlAsset!]!
+    pools: [TvlPool!]!
+    computedAt: String!
+  }
+
+  """One hourly TVL point. \`tvlUsd\` is a decimal string, not a \`Float\`."""
+  type TvlHistoryPoint {
+    bucket: String!
+    tvlUsd: String!
+    pricedPoolsCount: Int!
+    unpricedPoolsCount: Int!
+  }
+
+  """
+  Hourly TVL history: the same points as REST GET /tvl?history=true.
+  """
+  type TvlHistoryResponse {
+    network: String!
+    window: String!
+    interval: String!
+    points: [TvlHistoryPoint!]!
+  }
+
   type Query {
     """
     Aggregated price for a pair. Three outcomes are kept distinct:
@@ -441,6 +685,72 @@ export const schema = `
     network; any other value fails with INVALID_INPUT, as REST answers 400.
     """
     spreads(asset: String!, window: String, network: String): SpreadReport!
+    """
+    What a trade of amount would cost on the AMM, at the same figures as REST
+    GET /price/:assetA/:assetB/depth. Shares getDepth with the REST route, so
+    the two cannot drift.
+
+    network (testnet or mainnet) defaults to the active network; any other
+    value fails with INVALID_INPUT. An unknown pair fails with PAIR_NOT_FOUND
+    and a non-positive amount with INVALID_INPUT, as REST answers 404 and 400.
+    A watched pair that no pool can price is not an error: it resolves with
+    status "unavailable", a reason and the excluded pools, and null numbers.
+    """
+    depth(assetA: String!, assetB: String!, amount: Float! = 1000, network: String): DepthResult!
+    """
+    Price impact ladder and the sizes at which each slippage threshold is
+    crossed, at the same figures as REST GET /impact/:assetA/:assetB. Shares
+    getImpact with the REST route.
+
+    thresholds are percentages and default to [1, 5, 10]; liquidityFraction is
+    the share of the reserve the ladder may use and must be in (0, 1],
+    defaulting to 0.5. A non-empty list of positive thresholds is required.
+    Violations fail with INVALID_INPUT. A pair with no AMM pool fails with
+    PAIR_NOT_FOUND, which is where REST answers 404 unknown_pair.
+    """
+    impact(
+      assetA: String!
+      assetB: String!
+      thresholds: [Float!]
+      liquidityFraction: Float = 0.5
+      network: String
+    ): ImpactResult!
+    """
+    The SDEX order book merged with synthetic AMM levels, at the same figures
+    as REST GET /book/:assetA/:assetB. Both surfaces call computeBook.
+
+    depth is a fractional distance from spot and must be in [0, 0.5]; step is
+    the reserve fraction per synthetic rung and must be in [0.001, 0.1]. Both
+    default to the REST defaults (0.1 and 0.01) and are validated identically,
+    failing with INVALID_INPUT where REST answers 400. An unreachable venue is
+    reported in status and venues rather than as an empty book.
+    """
+    book(
+      assetA: String!
+      assetB: String!
+      depth: Float = 0.1
+      step: Float = 0.01
+      network: String
+    ): OrderBook!
+    """
+    Current total value locked per venue, asset and pool. Shares its
+    implementation with REST GET /tvl (computeCurrentTvl), so the figures
+    cannot drift between the two surfaces. \`network\` (testnet or mainnet)
+    defaults to the active network; any other value fails with INVALID_INPUT,
+    as REST answers 400. An unpriced pool keeps \`priced: false\` and
+    \`tvlUsd: null\`; it is never
+    folded in as a zero-valued pool. \`venues\` and \`byAsset\` are lists, with
+    the original map key as the \`venue\` / \`asset\` field.
+    """
+    tvl(network: String): TvlResponse
+    """
+    Hourly TVL history over \`windowHours\` (default 24, maximum 720). Shares
+    its implementation with REST GET /tvl?history=true (computeTvlHistory),
+    so the points cannot drift between the two surfaces. \`windowHours\` must
+    be an integer from 1 to 720; \`network\` (testnet or mainnet) defaults to
+    the active network. Invalid values fail with INVALID_INPUT.
+    """
+    tvlHistory(network: String, windowHours: Int): TvlHistoryResponse
   }
 
   type Subscription {
@@ -495,7 +805,7 @@ const NoIntrospectionFieldsRule = (context: ValidationContext) => ({
  * can disable it for production deployments that require a private schema.
  */
 export function resolveGraphQLUiOptions(
-  env: NodeJS.ProcessEnv = process.env,
+  env: Record<string, string | undefined> = getEnvironment(),
   overrides: GraphQLUiOptions = {},
 ): Required<GraphQLUiOptions> {
   const isProduction = (overrides.environment ?? env.NODE_ENV) === 'production'
@@ -507,17 +817,6 @@ export function resolveGraphQLUiOptions(
     graphiqlEnabled: overrides.graphiqlEnabled ?? parseBoolean(env.GRAPHIQL_ENABLED, !isProduction),
     introspectionEnabled: overrides.introspectionEnabled ?? parseBoolean(env.GRAPHQL_INTROSPECTION_ENABLED, true),
   }
-}
-
-function findPair(assetA: string, assetB: string, pairs: readonly WatchedPair[] = config.pairs) {
-  const normalize = (a: string) => a.toLowerCase() === 'native' ? 'XLM' : a.split(':')[0].toUpperCase()
-  const cA = normalize(assetA)
-  const cB = normalize(assetB)
-  return pairs.find(p => {
-    const pA = p.assetA.code.toUpperCase()
-    const pB = p.assetB.code.toUpperCase()
-    return (cA === pA && cB === pB) || (cA === pB && cB === pA)
-  })
 }
 
 /**
@@ -595,6 +894,101 @@ function asInvalidInput(err: unknown): never {
 }
 
 /**
+ * Resolves the optional network argument of a trade-cost query.
+ *
+ * Null means "the active network". Anything other than testnet/mainnet fails
+ * with INVALID_INPUT, the same refusal REST gives with its 400 bad_network.
+ */
+function requireNetwork(network: string | null | undefined): NetworkName {
+  if (network === undefined || network === null) return activeNetwork
+  if (network !== 'testnet' && network !== 'mainnet') {
+    throw new ErrorWithProps('network must be one of: testnet, mainnet', {
+      code: 'INVALID_INPUT',
+      field: 'network',
+    })
+  }
+  return network
+}
+
+/**
+ * Resolves a pair by the REST routes' issuer-aware rule (src/api/pairLookup.ts),
+ * failing with PAIR_NOT_FOUND where the REST routes answer 404 unwatched_pair.
+ */
+function requireWatchedPair(assetA: string, assetB: string, network: NetworkName) {
+  const pair = resolveWatchedPair(assetA, assetB, network)
+  if (!pair) {
+    throw new ErrorWithProps(`Pair ${assetA}/${assetB} not watched on ${network}`, {
+      code: 'PAIR_NOT_FOUND',
+    })
+  }
+  return pair
+}
+
+/**
+ * Upper bound for `tvlHistory.windowHours`: 30 days of hourly buckets. The
+ * REST route accepts any positive integer it can parse, but GraphQL rejects
+ * an out-of-range window instead of silently returning a huge scan.
+ */
+export const MAX_TVL_HISTORY_WINDOW_HOURS = 720
+const MIN_TVL_HISTORY_WINDOW_HOURS = 1
+const DEFAULT_TVL_HISTORY_WINDOW_HOURS = 24
+
+/** Validates `network` for the TVL queries, defaulting to the active network. */
+function tvlNetwork(network: string | null | undefined): NetworkName {
+  if (network != null && network !== 'testnet' && network !== 'mainnet') {
+    throw new ErrorWithProps('network must be one of: testnet, mainnet', {
+      code: 'INVALID_INPUT',
+      field: 'network',
+    })
+  }
+  return (network ?? activeNetwork) as NetworkName
+}
+
+/**
+ * Validates `windowHours`: a positive integer no larger than
+ * MAX_TVL_HISTORY_WINDOW_HOURS. Decimals are rejected here too, which is the
+ * layer a direct resolver call reaches; over HTTP the `Int` argument type
+ * rejects a non-integer before the resolver runs.
+ */
+function tvlWindowHours(value: number | null | undefined): number {
+  const windowHours = value ?? DEFAULT_TVL_HISTORY_WINDOW_HOURS
+  if (
+    !Number.isInteger(windowHours) ||
+    windowHours < MIN_TVL_HISTORY_WINDOW_HOURS ||
+    windowHours > MAX_TVL_HISTORY_WINDOW_HOURS
+  ) {
+    throw new ErrorWithProps(
+      `windowHours must be an integer between ${MIN_TVL_HISTORY_WINDOW_HOURS} and ${MAX_TVL_HISTORY_WINDOW_HOURS}`,
+      { code: 'INVALID_INPUT', field: 'windowHours' },
+    )
+  }
+  return windowHours
+}
+
+/**
+ * Renders a monetary figure the REST computation already produced as a decimal
+ * string.
+ *
+ * This calls `String(number)`, i.e. JavaScript's default number-to-string
+ * conversion. It does not perform an additional numeric conversion such as
+ * `parseFloat`/`Number()`, so the GraphQL edge does not narrow the value
+ * beyond what the REST computation already produced. However, `String(number)`
+ * is not a precision-preserving decimal formatter: very small or very large
+ * magnitudes may be rendered in scientific notation (e.g. `5e-7`), and the
+ * underlying binary floating-point value may not represent the exact decimal
+ * produced upstream. Monetary precision is therefore bounded by the `number`
+ * input, not expanded by this function.
+ */
+function decimal(value: number): string {
+  return String(value)
+}
+
+function nullableDecimal(value: number | null | undefined): string | null {
+  if (value === null || value === undefined) return null
+  return decimal(value)
+}
+
+/**
  * Required scope for each GraphQL operation field, matching its REST equivalent route (#618).
  * Every query, mutation and subscription field declares the scope it needs.
  */
@@ -608,6 +1002,12 @@ export const FIELD_SCOPES: Record<string, string> = {
   screener: 'read:prices',
   volumes: 'read:prices',
   spreads: 'read:prices',
+  // The trade-cost queries share their REST routes' read:prices scope.
+  depth: 'read:prices',
+  impact: 'read:prices',
+  book: 'read:prices',
+  tvl: 'read:prices',
+  tvlHistory: 'read:prices',
   priceUpdated: 'subscribe',
 }
 
@@ -690,7 +1090,7 @@ export const resolvers = {
           )
         }
       }
-      const pair = findPair(assetA, assetB)
+      const pair = findPair(assetA, assetB, activeNetwork)
       if (!pair) {
         throw new ErrorWithProps(
           `Pair ${assetA}/${assetB} is not tracked on ${activeNetwork}`,
@@ -709,7 +1109,8 @@ export const resolvers = {
       const cacheKey = `${activeNetwork}:${pairKey}`
       const cached = await getCachedPrice(cacheKey)
       if (cached) {
-        try { return JSON.parse(cached) } catch { /* fall through */ }
+        // A payload that an older release cached lacks the field, which GraphQL would refuse (#219).
+        try { return { excludedVenues: [], ...JSON.parse(cached) } } catch { /* fall through */ }
       }
 
       const agg = await getAggregatedPrice(pairKey, activeNetwork)
@@ -725,9 +1126,33 @@ export const resolvers = {
       _: unknown,
       { assetA, assetB, amount }: { assetA: string; assetB: string; amount: number }
     ) {
-      const pair = findPair(assetA, assetB)
-      if (!pair) return null
-      return getBestRoute(pair.assetA, pair.assetB, pair.pairKey, amount)
+      // Validate the identifiers and amount before resolution, so a malformed
+      // request is INVALID_INPUT regardless of whether the pair is watched.
+      for (const [field, value] of [['assetA', assetA], ['assetB', assetB]] as const) {
+        if (!parseAssetStr(value)) {
+          throw new ErrorWithProps(
+            `Invalid ${field}: expected CODE or CODE:ISSUER, got "${value}"`,
+            { code: 'INVALID_INPUT', field },
+          )
+        }
+      }
+      if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+        throw new ErrorWithProps('amount must be a positive finite number', {
+          code: 'INVALID_INPUT',
+          field: 'amount',
+        })
+      }
+
+      // Shared issuer-aware resolution with getPrice; an unknown pair is an
+      // error, never a successful null result.
+      const pair = findPair(assetA, assetB, activeNetwork)
+      if (!pair) {
+        throw new ErrorWithProps(
+          `Pair ${assetA}/${assetB} is not tracked on ${activeNetwork}`,
+          { code: 'PAIR_NOT_FOUND' },
+        )
+      }
+      return getBestRoute(pair.assetA, pair.assetB, pair.pairKey, amount, activeNetwork)
     }),
 
     getPriceHistory: withScope('read:history', async function (
@@ -804,14 +1229,15 @@ export const resolvers = {
         }
       }
 
-      const pair = findPair(assetA, assetB, getNetworkConfig(net).pairs)
+      const pair = findPair(assetA, assetB, net)
       if (!pair) {
         throw new ErrorWithProps(
           `Pair ${assetA}/${assetB} is not tracked on ${net}`,
           { code: 'PAIR_NOT_FOUND' },
         )
       }
-      const conditions: string[] = ['pair_key = $1', 'window = $2', 'network = $3']
+      // "window" is a reserved word in Postgres: unquoted it is a syntax error.
+      const conditions: string[] = ['pair_key = $1', '"window" = $2', 'network = $3']
       const params: any[] = [pair.pairKey, window, net]
 
       if (fromDate) {
@@ -828,7 +1254,7 @@ export const resolvers = {
       const limitParam = `$${params.length}`
 
       const result = await pgPool.query(
-        `SELECT bucket, window, vwap, sdex_vwap, amm_vwap,
+        `SELECT bucket, "window", vwap, sdex_vwap, amm_vwap,
                 volume, trade_count, open_price, close_price,
                 high_price, low_price
          FROM price_aggregates
@@ -1041,6 +1467,207 @@ export const resolvers = {
       return computeSpreads(asset, window ?? undefined, network ?? undefined)
         .catch(asInvalidInput)
     }),
+
+    depth: withScope('read:prices', async function (
+      _: unknown,
+      { assetA, assetB, amount, network }: {
+        assetA: string
+        assetB: string
+        amount?: number | null
+        network?: string | null
+      }
+    ) {
+      const resolvedNetwork = requireNetwork(network)
+      const pair = requireWatchedPair(assetA, assetB, resolvedNetwork)
+      // Number(), not parseFloat(): REST rejects trailing junk instead of
+      // silently pricing a different trade than the caller asked for.
+      const size = Number(amount ?? 1000)
+      if (!Number.isFinite(size) || size <= 0) {
+        throw new ErrorWithProps('amount must be a positive number', {
+          code: 'INVALID_INPUT',
+          field: 'amount',
+        })
+      }
+
+      // Argument order is (network, pairKey, amount, feeOpts). network and
+      // pairKey are both strings, so swapping the first two compiles cleanly
+      // and then prices against a network named "XLM/USDC" — see the warning
+      // above the REST route's identical call.
+      const depthResult = await getDepth(resolvedNetwork, pair.pairKey, size, {
+        horizonUrl: getNetworkConfig(resolvedNetwork).horizon.url,
+      })
+
+      // The REST route adds the pair's asset codes around the same union, so
+      // the two surfaces return the same fields.
+      return {
+        assetA: pair.assetA.code,
+        assetB: pair.assetB.code,
+        ...depthResult,
+      }
+    }),
+
+    impact: withScope('read:prices', async function (
+      _: unknown,
+      {
+        assetA,
+        assetB,
+        thresholds,
+        liquidityFraction,
+        network,
+      }: {
+        assetA: string
+        assetB: string
+        thresholds?: number[] | null
+        liquidityFraction?: number | null
+        network?: string | null
+      }
+    ) {
+      const resolvedNetwork = requireNetwork(network)
+      const pair = requireWatchedPair(assetA, assetB, resolvedNetwork)
+
+      // The REST route's validation, in the same order: pair, thresholds and
+      // liquidity fraction, then the AMM read.
+      const thresholdList = thresholds ?? [1, 5, 10]
+      const fraction = liquidityFraction ?? 0.5
+      if (
+        thresholdList.length === 0 ||
+        thresholdList.some(value => !Number.isFinite(value) || value <= 0)
+      ) {
+        throw new ErrorWithProps('thresholds must be positive numbers', {
+          code: 'INVALID_INPUT',
+          field: 'thresholds',
+        })
+      }
+      if (!Number.isFinite(fraction) || fraction <= 0 || fraction > 1) {
+        throw new ErrorWithProps('liquidityFraction must be between 0 and 1', {
+          code: 'INVALID_INPUT',
+          field: 'liquidityFraction',
+        })
+      }
+
+      const impact = await getImpact(
+        pair.pairKey,
+        { thresholds: thresholdList, liquidityFraction: fraction },
+        resolvedNetwork,
+      )
+      // REST answers 404 unknown_pair here; PAIR_NOT_FOUND is the GraphQL code
+      // for "this pair has no data on this surface".
+      if (!impact) {
+        throw new ErrorWithProps(`No AMM liquidity available for ${assetA}/${assetB}`, {
+          code: 'PAIR_NOT_FOUND',
+        })
+      }
+      return {
+        assetA: pair.assetA.code,
+        assetB: pair.assetB.code,
+        pairKey: pair.pairKey,
+        network: resolvedNetwork,
+        ...impact,
+      }
+    }),
+
+    book: withScope('read:prices', async function (
+      _: unknown,
+      { assetA, assetB, depth, step, network }: {
+        assetA: string
+        assetB: string
+        depth?: number | null
+        step?: number | null
+        network?: string | null
+      }
+    ) {
+      try {
+        // The REST route's own validation and computation: one implementation,
+        // two transports.
+        const query = parseBookQuery({ depth, step, network })
+        const { book } = await computeBook({
+          assetA,
+          assetB,
+          depth: query.depth,
+          step: query.step,
+          network: query.network ?? activeNetwork,
+        })
+        // Rest's provenance object is flattened into the OrderBook type so the
+        // deepest application selection stays within the query-depth limit.
+        const { provenance, ...rest } = book
+        return {
+          ...rest,
+          sampledAt: provenance.sampledAt,
+          sampleCount: provenance.sampleCount,
+          venues: provenance.venues,
+        }
+      } catch (error) {
+        if (error instanceof BookInputError) {
+          throw new ErrorWithProps(error.message, {
+            code: 'INVALID_INPUT',
+            field: error.field,
+          })
+        }
+        throw error
+      }
+    }),
+
+    tvl: withScope('read:prices', async function (
+      _: unknown,
+      { network }: { network?: string | null }
+    ) {
+      // computeCurrentTvl (src/routes/tvl.ts) owns the SQL and the aggregation;
+      // this layer validates the inputs and reshapes maps into typed lists.
+      const report = await computeCurrentTvl(tvlNetwork(network))
+      return {
+        ...report,
+        totalTvlUsd: decimal(report.totalTvlUsd),
+        venues: Object.entries(report.venues).map(([venue, figures]) => ({
+          venue,
+          tvlUsd: decimal(figures.tvlUsd),
+          poolCount: figures.poolCount,
+          pricedPoolCount: figures.pricedPoolCount,
+          unpricedPoolCount: figures.unpricedPoolCount,
+        })),
+        byAsset: Object.entries(report.byAsset).map(([asset, figures]) => ({
+          asset,
+          amount: decimal(figures.amount),
+          priceUsd: nullableDecimal(figures.priceUsd),
+          priceSource: figures.priceSource,
+          tvlUsd: nullableDecimal(figures.tvlUsd),
+          priced: figures.priced,
+        })),
+        pools: report.pools.map(pool => ({
+          poolId: pool.poolId,
+          venue: pool.venue,
+          pairKey: pool.pairKey,
+          assetA: pool.assetA,
+          assetB: pool.assetB,
+          reserveA: decimal(pool.reserveA),
+          reserveB: decimal(pool.reserveB),
+          priced: pool.priced,
+          tvlUsd: nullableDecimal(pool.tvlUsd),
+          assetAPrice: nullableDecimal(pool.valuationSources.assetA?.price),
+          assetAPriceSource: pool.valuationSources.assetA?.source ?? null,
+          assetAPriceTimestamp: pool.valuationSources.assetA?.timestamp ?? null,
+          assetBPrice: nullableDecimal(pool.valuationSources.assetB?.price),
+          assetBPriceSource: pool.valuationSources.assetB?.source ?? null,
+          assetBPriceTimestamp: pool.valuationSources.assetB?.timestamp ?? null,
+        })),
+      }
+    }),
+
+    tvlHistory: withScope('read:prices', async function (
+      _: unknown,
+      { network, windowHours }: { network?: string | null; windowHours?: number | null }
+    ) {
+      // Validate both arguments before the REST computation touches the DB.
+      const net = tvlNetwork(network)
+      const hours = tvlWindowHours(windowHours)
+      const report = await computeTvlHistory(net, hours)
+      return {
+        ...report,
+        points: report.points.map(point => ({
+          ...point,
+          tvlUsd: decimal(point.tvlUsd),
+        })),
+      }
+    }),
   },
 
   Subscription: {
@@ -1132,7 +1759,7 @@ export const resolvers = {
 
 export async function registerGraphQL(app: FastifyInstance, uiOptions: GraphQLUiOptions = {}) {
   const maxQueryDepth = getMaxGraphQLQueryDepth()
-  const { graphiqlEnabled, introspectionEnabled } = resolveGraphQLUiOptions(process.env, uiOptions)
+  const { graphiqlEnabled, introspectionEnabled } = resolveGraphQLUiOptions(getEnvironment(), uiOptions)
 
   await app.register(mercurius, {
     schema,
@@ -1147,6 +1774,9 @@ export async function registerGraphQL(app: FastifyInstance, uiOptions: GraphQLUi
     validationRules: ({ operationName }) => [
       ...(introspectionEnabled ? [] : [NoIntrospectionFieldsRule]),
       ...queryDepthValidationRules(maxQueryDepth, operationName),
+      // Aliases do not add depth, so the trade-cost queries need their own
+      // bound on how many times one document may select them.
+      ...costlyRootFieldValidationRules(operationName),
     ],
     errorFormatter: formatGraphQLErrors,
     path: '/graphql',

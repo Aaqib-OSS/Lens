@@ -287,7 +287,7 @@ export interface paths {
         };
         /**
          * Get historical 1-minute price snapshots
-         * @description Returns minute-resolution price snapshots for a pair over [from, to], optionally aggregated into 5m or 1h buckets, with exact numeric arithmetic in the database so a sum does not depend on row order. Snapshots are retained for ~30 days. Paginated with the shared keyset convention: ordered by bucket start time ascending, default limit 1000, maximum 10000 points. With format=csv the pagination envelope travels in the X-Next-Cursor and X-Has-More response headers; with format=json it is in the body. Gated by x402 (matches the /price prefix).
+         * @description Returns minute-resolution price snapshots for a pair over [from, to], optionally aggregated into 5m or 1h buckets, with exact numeric arithmetic in the database so a sum does not depend on row order. Snapshots are retained for ~30 days. Paginated with the shared keyset convention: ordered by bucket start time ascending, default limit 1000, maximum 10000 points. With format=csv the pagination envelope travels in the X-Next-Cursor and X-Has-More response headers; with format=json it is in the body. When known gaps overlap the window, format=json adds incomplete and gaps to the body, while format=csv carries the bounded declaration in the X-Incomplete, X-Gap-Count, X-First-Gap and X-Last-Gap headers. Gated by x402 (matches the /price prefix).
          */
         get: operations["getPriceSnapshots"];
         put?: never;
@@ -706,7 +706,22 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Compute price correlation matrix across a basket of assets over a window */
+        /**
+         * Compute price correlation matrix across a basket of assets over a window
+         * @description Every requested asset is priced in one quote asset, read only from the
+         *     one watched pair between that asset and the quote (the stored
+         *     direction is honoured; no cross rates are derived). Codes match
+         *     case-insensitively. Prices are bucketed in the database, one close per
+         *     asset per bucket, and the Pearson coefficient is computed on
+         *     bucket-to-bucket simple returns over intervals both assets share.
+         *     A cell with no coefficient says why in `reason`: `ambiguous_asset`
+         *     (the code matches more than one pair against the quote, e.g. two
+         *     issuers; listed in `ambiguousAssets`), `no_quote_pair` (no pair
+         *     against the quote; listed in `unquotedAssets`), `no_data_in_window`
+         *     (the pair exists but has no prices in the window),
+         *     `insufficient_overlap`, or `zero_variance` (returns never change;
+         *     `status: zero_variance`).
+         */
         get: operations["getCorrelation"];
         put?: never;
         post?: never;
@@ -960,7 +975,7 @@ export interface components {
          * @description Stable machine-readable error code. Branch on this, never on `error`, which is human-readable.
          * @enum {string}
          */
-        ErrorCode: "missing_parameter" | "invalid_parameter" | "bad_network" | "bad_interval" | "bad_window" | "unsupported" | "unknown_pair" | "unwatched_pair" | "pair_already_watched" | "unauthorized" | "not_found" | "upstream_unavailable" | "internal_error" | "rate_limited" | "payment_required" | "payment_invalid" | "payment_verification_failed" | "quota_exceeded" | "admin_not_configured" | "admin_unauthorized" | "missing" | "malformed" | "unknown" | "revoked" | "expired" | "insufficient_scope" | "discovery_database_unavailable" | "VALIDATION_ERROR" | "UNSUPPORTED_PARAMETER" | "INVALID_NETWORK" | "STALE_DATA" | "INVALID_PRICE" | "INTERNAL_ERROR" | "DB_POOL_EXHAUSTED";
+        ErrorCode: "missing_parameter" | "invalid_parameter" | "bad_network" | "bad_interval" | "bad_window" | "unsupported" | "unknown_pair" | "unwatched_pair" | "pair_already_watched" | "unauthorized" | "not_found" | "upstream_unavailable" | "internal_error" | "rate_limited" | "payment_required" | "payment_invalid" | "payment_verification_failed" | "quota_exceeded" | "admin_not_configured" | "admin_unauthorized" | "missing" | "malformed" | "unknown" | "revoked" | "expired" | "insufficient_scope" | "discovery_database_unavailable" | "VALIDATION_ERROR" | "UNSUPPORTED_PARAMETER" | "INVALID_NETWORK" | "STALE_DATA" | "INVALID_PRICE" | "INTERNAL_ERROR" | "DB_POOL_EXHAUSTED" | "DB_QUERY_TIMEOUT";
         Error: {
             /** @description Human-readable error message. Do not branch on it. */
             error: string;
@@ -1228,6 +1243,8 @@ export interface components {
             /** @enum {string} */
             confidence?: "high" | "medium" | "low" | "unknown";
             lastTradeAgeSeconds?: number | null;
+            /** @description Age of the newest observation of any kind, pool snapshots included. Only lastTradeAgeSeconds decides stale. */
+            lastObservationAgeSeconds?: number | null;
             /**
              * Format: date-time
              * @description Observation timestamp of the newest input data point used.
@@ -1237,8 +1254,10 @@ export interface components {
             inputCount?: number;
             /** @description Configured staleness threshold in seconds for this response. */
             stalenessThresholdSeconds?: number;
-            /** @description True if the time elapsed since newestInputObservedAt exceeds stalenessThresholdSeconds. */
+            /** @description True if the last real trade is at least stalenessThresholdSeconds old, or if the pair has observations but no real trade. */
             stale?: boolean;
+            /** @description On-chain venues left out of this price because their last read for this pair failed. They count again after the next successful read. Empty when every venue answered. */
+            excludedVenues?: string[];
         };
         RouteHop: {
             assetIn: components["schemas"]["Asset"];
@@ -1399,7 +1418,7 @@ export interface components {
             pairKey: string;
             /** @enum {string} */
             network: "testnet" | "mainnet";
-            twap: number | string;
+            twap: (number | string) | null;
             windowMinutes: number;
             /** @description Requested fixed sampling interval in seconds, or null when using continuous event-time weighting. */
             sampleIntervalSeconds: number | null;
@@ -1420,7 +1439,7 @@ export interface components {
             inputCount: number;
             /** @description Configured staleness threshold in seconds for this response. */
             stalenessThresholdSeconds: number;
-            /** @description True if the time elapsed since newestInputObservedAt exceeds stalenessThresholdSeconds. */
+            /** @description True when there is no usable price, only a carry-in observation, or the newest input reaches the staleness threshold. */
             stale: boolean;
             incomplete?: boolean;
             gaps?: components["schemas"]["DataGap"][];
@@ -1862,18 +1881,33 @@ export interface components {
             network: "testnet" | "mainnet";
             /** @enum {string} */
             window: "5m" | "15m" | "1h" | "24h" | "7d" | "30d";
+            /** @description Asset code every series is priced in */
+            quote: string;
+            /**
+             * @description Pearson coefficient on bucket-to-bucket simple returns of the bucket close
+             * @enum {string}
+             */
+            method: "pearson_simple_returns";
+            /** @description Bucket width used for the series (60 up to 1h, 300 up to 24h, 3600 up to 7d, 14400 beyond) */
+            bucketSeconds: number;
             /** Format: date-time */
             startTime: string;
             /** Format: date-time */
             endTime: string;
             assets: string[];
+            /** @description Requested assets with no watched pair against the quote */
+            unquotedAssets: string[];
+            /** @description Requested assets whose code matches more than one pair against the quote, with those pair keys. They are refused rather than pooled. */
+            ambiguousAssets: {
+                [key: string]: string[];
+            };
             /** @description Symmetric correlation matrix keyed by asset pair */
             matrix: {
                 [key: string]: {
                     [key: string]: number | null;
                 };
             };
-            /** @description Overlapping sample count per pair */
+            /** @description Number of returns over shared intervals per pair */
             sampleCounts: {
                 [key: string]: {
                     [key: string]: number;
@@ -1884,10 +1918,15 @@ export interface components {
         CorrelationCell: {
             assetA: string;
             assetB: string;
-            /** @description Pearson correlation coefficient between -1 and 1, or null if insufficient */
+            /** @description Pearson correlation coefficient of returns between -1 and 1, or null when it cannot be computed */
             coefficient: number | null;
             /** @enum {string} */
-            status: "computed" | "insufficient";
+            status: "computed" | "insufficient" | "zero_variance";
+            /**
+             * @description Why the coefficient is null; null when computed
+             * @enum {string|null}
+             */
+            reason: "ambiguous_asset" | "no_quote_pair" | "no_data_in_window" | "insufficient_overlap" | "zero_variance" | null;
             sampleCount: number;
             provenance: {
                 sampleCount: number;
@@ -2102,9 +2141,15 @@ export interface components {
             homeDomain: string | null;
             /** @example circle.com */
             domain: string | null;
-            /** @example 7 */
+            /**
+             * @description Actual Stellar asset precision used to scale raw amounts; independent of the issuer display preference.
+             * @example 7
+             */
             decimals: number;
-            /** @example 2 */
+            /**
+             * @description Issuer wallet display hint from stellar.toml display_decimals; an integer from 0 to 7, or null when missing or invalid.
+             * @example 2
+             */
             displayDecimals?: number | null;
             /**
              * @example verified
@@ -2125,6 +2170,8 @@ export interface components {
                 /** @enum {string} */
                 status: "verified" | "unverified";
                 verified: boolean;
+                /** @description Whether the Horizon and stellar.toml checks completed successfully */
+                checkComplete: boolean;
                 /** Format: date-time */
                 checkedAt: string;
                 tomlUrl: string | null;
@@ -2135,6 +2182,8 @@ export interface components {
                 checkedAt: string;
                 tomlUrl: string | null;
                 verified: boolean;
+                /** @description Whether the metadata lookup completed successfully */
+                checkComplete: boolean;
             };
         };
         AssetsResponse: {
@@ -2150,7 +2199,9 @@ export interface components {
             name: string | null;
             homeDomain: string | null;
             domain: string | null;
+            /** @description Actual Stellar asset precision used to scale raw amounts; independent of the issuer display preference. */
             decimals: number;
+            /** @description Issuer wallet display hint from stellar.toml display_decimals; an integer from 0 to 7, or null when missing or invalid. */
             displayDecimals?: number | null;
             /** @enum {string} */
             status: "verified" | "unverified";
@@ -2247,7 +2298,7 @@ export interface components {
     };
     requestBodies: never;
     headers: {
-        /** @description Per-route cache policy (see "Cache policy" in the API description). Every route sends a deliberate `Cache-Control`: live prices `public, max-age=30`; aggregates `public, max-age=60`; `/pairs` and `/pools` `public, max-age=300`; closed candle windows `public, max-age=86400`; per-caller, operator and error responses `no-store`. */
+        /** @description Per-route cache policy (see "Cache policy" in the API description). Every route sends a deliberate `Cache-Control`: `/status` and `/venues/registry` `public, max-age=15`; live prices and order books `public, max-age=30`; aggregates `public, max-age=60`; slower-moving views `public, max-age=120`; `/pairs`, `/pools` and `/benchmark/*` `public, max-age=300`; discovery, payment documents and asset metadata `public, max-age=3600`; closed candle windows `public, max-age=3600, stale-while-revalidate=86400`; per-caller, operator, `/live`, `/ready`, `/graphql`, `/metrics`, `/ws` and error responses `no-store`. */
         CacheControl: string;
     };
     pathItems: never;
@@ -2351,10 +2402,10 @@ export interface operations {
             query?: {
                 /** @description Stellar network to answer for — `testnet` or `mainnet`. Defaults to this instance's configured `STELLAR_NETWORK`. An unrecognised value is rejected with 400. DB-backed reads are currently served from whichever network this instance indexes, even when another is requested. */
                 network?: components["parameters"]["NetworkQuery"];
-                /** @description Return historical time series of TVL when true */
+                /** @description Return historical time series of TVL when true. Must be `true` or `false`; any other value is rejected with 400. */
                 history?: boolean;
-                /** @description Historical lookback window in hours (default 24). When the server prunes old pool snapshots, the window is capped at that retention period; the response's `window` field reports the window actually used. */
-                window?: string;
+                /** @description Historical lookback window in whole hours (default 24). Must be an integer from 1 to 8760; anything else is rejected with 400. When the server prunes old pool snapshots, the window is capped at that retention period; the response's `window` field reports the window actually used. */
+                window?: number;
             };
             header?: never;
             path?: never;
@@ -2379,6 +2430,13 @@ export interface operations {
                         uptimeSeconds: number;
                     };
                 };
+            };
+            /** @description Invalid parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -2472,6 +2530,20 @@ export interface operations {
                         retentionPath?: "starting" | "redis_queue" | "in_process";
                         /** @description Whether this deployment has an ADMIN_TOKEN configured, so an operator can tell a rejected token from a disabled admin surface. Reports only that a token is set, never any part of its value. Admin routes answer 503 admin_not_configured when this is false. */
                         adminConfigured?: boolean;
+                        /** @description One entry per enabled venue: its last successful read, the last time it stored a new price, and how many polls in a row have failed since. A venue that answers without news keeps a recent lastSuccess while lastWrite ages; a venue that is down stops moving on both. */
+                        venueHeartbeats?: {
+                            venue: string;
+                            /** @enum {string} */
+                            network: "testnet" | "mainnet";
+                            /** Format: date-time */
+                            lastSuccess: string | null;
+                            /** Format: date-time */
+                            lastWrite: string | null;
+                            consecutiveFailures: number;
+                            stalenessThresholdMs: number;
+                            /** @description True once lastSuccess is older than stalenessThresholdMs, or when every poll so far failed. The age of lastWrite does not count, because an unchanged pool stores no new price. */
+                            stale: boolean;
+                        }[];
                     };
                 };
             };
@@ -2940,7 +3012,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description Invalid parameters */
+            /** @description Invalid parameters. Also returned when `from` is after `to`, or when the window would produce more than 10000 buckets for the chosen interval; narrow the range or use a larger interval. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2988,6 +3060,14 @@ export interface operations {
                     "X-Next-Cursor"?: string;
                     /** @description 'true' when another page exists, 'false' otherwise. */
                     "X-Has-More"?: "true" | "false";
+                    /** @description Present as `true` on a CSV response whose window overlaps one or more known gaps in the data. Absent when the window is complete. */
+                    "X-Incomplete"?: "true";
+                    /** @description Number of known gaps overlapping the CSV window. */
+                    "X-Gap-Count"?: number;
+                    /** @description ISO 8601 start time of the earliest overlapping gap. */
+                    "X-First-Gap"?: string;
+                    /** @description ISO 8601 end time of the latest overlapping gap. */
+                    "X-Last-Gap"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4026,7 +4106,7 @@ export interface operations {
         parameters: {
             query: {
                 /**
-                 * @description Asset code; repeat for each basket member (at least two).
+                 * @description Asset code; repeat for each basket member (at least two, at most ten). Empty and case-insensitive duplicate codes are rejected.
                  * @example [
                  *       "XLM",
                  *       "USDC"
@@ -4034,7 +4114,7 @@ export interface operations {
                  */
                 asset: string[];
                 /**
-                 * @description Relative weight for each `asset`, in the same order.
+                 * @description Positive finite plain decimal weight for each `asset`, in the same order. Scientific notation and other non-decimal forms are rejected.
                  * @example [
                  *       0.6,
                  *       0.4
@@ -4058,7 +4138,7 @@ export interface operations {
                     "application/json": components["schemas"]["BasketResponse"];
                 };
             };
-            /** @description Missing assets or mismatched/invalid weights */
+            /** @description Missing, empty, repeated or too many assets, or mismatched/invalid weights */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -4072,10 +4152,15 @@ export interface operations {
         parameters: {
             query: {
                 /**
-                 * @description Comma-separated or repeated asset codes (at least two)
-                 * @example XLM,USDC
+                 * @description Comma-separated or repeated asset codes, at least two and at most ten. Must not include the quote asset.
+                 * @example XLM,EURC
                  */
                 assets: string | string[];
+                /**
+                 * @description Asset code every requested asset is priced in. Defaults to USDC. Must not be one of the requested assets.
+                 * @example USDC
+                 */
+                quote?: string;
                 /** @description Lookback window (5m, 15m, 1h, 24h, 7d, 30d). Defaults to 24h. */
                 window?: "5m" | "15m" | "1h" | "24h" | "7d" | "30d";
                 /** @description Stellar network to answer for — `testnet` or `mainnet`. Defaults to this instance's configured `STELLAR_NETWORK`. An unrecognised value is rejected with 400. DB-backed reads are currently served from whichever network this instance indexes, even when another is requested. */
@@ -4096,12 +4181,14 @@ export interface operations {
                     "application/json": components["schemas"]["CorrelationResponse"];
                 };
             };
-            /** @description Missing or invalid parameters */
+            /** @description Missing or invalid parameters, more than ten assets, or the quote asset listed in assets (invalid_parameter) */
             400: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
             };
             429: components["responses"]["TooManyRequests"];
             /** @description Correlation computation failed */
@@ -4539,7 +4626,7 @@ export interface operations {
                     "application/json": components["schemas"]["AssetsResponse"];
                 };
             };
-            /** @description Invalid request parameters */
+            /** @description Invalid request parameters (for example, `verified` is not one of `true`, `false`, `1`, `0`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -4579,7 +4666,7 @@ export interface operations {
                     "application/json": components["schemas"]["AssetDetailResponse"];
                 };
             };
-            /** @description Invalid asset code or parameters */
+            /** @description Invalid asset code or parameters (for example, a malformed issuer address or more than one `:` in `code`) */
             400: {
                 headers: {
                     [name: string]: unknown;

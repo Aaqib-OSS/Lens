@@ -38,7 +38,8 @@ const { testnetPairs, mainnetPairs } = vi.hoisted(() => ({
   ],
 }))
 
-vi.mock('../config', () => ({
+vi.mock('../config', async () => ({
+  ...(await vi.importActual<typeof import('../config')>('../config')),
   config: {
     pairs: testnetPairs,
     cache: { priceTtl: 10 },
@@ -77,9 +78,9 @@ describe('GET /price/:assetA/:assetB confidence score', () => {
 
     mockQuery.mockImplementation(async (sql: string) => {
       if (sql.includes('AVG(spot_price::numeric)')) return { rows: [{ amm_price: '0.1' }] }
-      if (sql.includes('MAX(timestamp) as last_trade')) return { rows: [{ last_trade: recent }] }
+      if (sql.includes('as last_trade')) return { rows: [{ last_trade: recent }] }
       if (sql.includes('GROUP BY source')) return { rows: [{ source: 'SDEX', vol: '100' }, { source: 'AMM', vol: '50' }] }
-      if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) return { rows: [{ sources: '2' }] }
+      if (sql.includes('COUNT(DISTINCT source')) return { rows: [{ sources: '2' }] }
       if (sql.includes('SUM(price::numeric * base_volume::numeric)')) return { rows: [{ vwap: '0.1' }] }
       if (sql.includes('price_24h_ago')) return { rows: [{ price_24h_ago: '0.09', price_now: '0.1' }] }
       return { rows: [] }
@@ -102,9 +103,9 @@ describe('GET /price/:assetA/:assetB confidence score', () => {
 
     mockQuery.mockImplementation(async (sql: string) => {
       if (sql.includes('AVG(spot_price::numeric)')) return { rows: [{ amm_price: '0.1' }] }
-      if (sql.includes('MAX(timestamp) as last_trade')) return { rows: [{ last_trade: twoMinAgo }] }
+      if (sql.includes('as last_trade')) return { rows: [{ last_trade: twoMinAgo }] }
       if (sql.includes('GROUP BY source')) return { rows: [{ source: 'SDEX', vol: '100' }] }
-      if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) return { rows: [{ sources: '1' }] }
+      if (sql.includes('COUNT(DISTINCT source')) return { rows: [{ sources: '1' }] }
       if (sql.includes('SUM(price::numeric * base_volume::numeric)')) return { rows: [{ vwap: '0.1' }] }
       if (sql.includes('price_24h_ago')) return { rows: [{ price_24h_ago: '0.09', price_now: '0.1' }] }
       return { rows: [] }
@@ -123,8 +124,8 @@ describe('GET /price/:assetA/:assetB confidence score', () => {
     const tenMinAgo = new Date(now.getTime() - 600000).toISOString() // 10m ago
 
     mockQuery.mockImplementation(async (sql: string) => {
-      if (sql.includes('MAX(timestamp) as last_trade')) return { rows: [{ last_trade: tenMinAgo }] }
-      if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) return { rows: [{ sources: '1' }] }
+      if (sql.includes('as last_trade')) return { rows: [{ last_trade: tenMinAgo }] }
+      if (sql.includes('COUNT(DISTINCT source')) return { rows: [{ sources: '1' }] }
       if (sql.includes('GROUP BY source')) return { rows: [{ source: 'SDEX', vol: '100' }] }
       if (sql.includes('SUM(price::numeric * base_volume::numeric)')) return { rows: [{ vwap: '0.1' }] }
       if (sql.includes('price_24h_ago')) return { rows: [{ price_24h_ago: '0.09', price_now: '0.1' }] }
@@ -141,7 +142,7 @@ describe('GET /price/:assetA/:assetB confidence score', () => {
 
   it('returns unknown confidence when no trades found', async () => {
     mockQuery.mockImplementation(async (sql: string) => {
-      if (sql.includes('MAX(timestamp) as last_trade')) return { rows: [{ last_trade: null }] }
+      if (sql.includes('as last_trade')) return { rows: [{ last_trade: null }] }
       return { rows: [] }
     })
 
@@ -242,11 +243,11 @@ describe('GET /price/:assetA/:assetB network scoping', () => {
     mockGetBestRoute.mockResolvedValue({ route: 'SDEX' })
     mockQuery.mockImplementation(async (sql: string) => {
       if (sql.includes('AVG(spot_price::numeric)')) return { rows: [{ amm_price: '0.1' }] }
-      if (sql.includes('MAX(timestamp) as last_trade')) {
+      if (sql.includes('as last_trade')) {
         return { rows: [{ last_trade: new Date(Date.now() - 10000).toISOString() }] }
       }
       if (sql.includes('GROUP BY source')) return { rows: [{ source: 'SDEX', vol: '100' }] }
-      if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) return { rows: [{ sources: '1' }] }
+      if (sql.includes('COUNT(DISTINCT source')) return { rows: [{ sources: '1' }] }
       if (sql.includes('SUM(price::numeric * base_volume::numeric)')) return { rows: [{ vwap: '0.1' }] }
       if (sql.includes('price_24h_ago')) return { rows: [{ price_24h_ago: '0.09', price_now: '0.1' }] }
       return { rows: [] }
@@ -328,6 +329,19 @@ describe('GET /price/twap/:assetA/:assetB network scoping', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mockQuery.mockResolvedValue({ rows: [] })
+  })
+
+  it('returns a null stale TWAP in both decimal formats for an empty window', async () => {
+    const app = await buildApp()
+    try {
+      for (const query of ['', '?decimalFormat=string']) {
+        const res = await app.inject({ method: 'GET', url: `/price/twap/XLM/USDC${query}` })
+        expect(res.statusCode).toBe(200)
+        expect(res.json()).toMatchObject({ twap: null, stale: true, sampleCount: 0, inputCount: 0, newestInputObservedAt: null })
+      }
+    } finally {
+      await app.close()
+    }
   })
 
   it('filters on network, passes it to query, and echoes network in response', async () => {

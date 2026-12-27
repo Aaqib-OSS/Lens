@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest'
-import { ledgerFromPagingToken, resolvePageLedgers } from '../ingest/toid'
+import {
+  calculateStartingCursor,
+  firstPagingTokenOfLedger,
+  ledgerFromPagingToken,
+  resolvePageLedgers,
+} from '../ingest/toid'
 
 describe('ledgerFromPagingToken', () => {
   it('derives the ledger from real Horizon trade ids', () => {
@@ -53,5 +58,55 @@ describe('resolvePageLedgers', () => {
     // The caller must skip the batch rather than write a fabricated ledger.
     expect(resolvePageLedgers(['p-1'], null)).toBeNull()
     expect(resolvePageLedgers([], null)).toBeNull()
+  })
+
+  describe('calculateStartingCursor', () => {
+    it('defaults to "now" when lookback is 0 or negative', () => {
+      expect(calculateStartingCursor(0)).toBe('now')
+      expect(calculateStartingCursor(-1)).toBe('now')
+      expect(calculateStartingCursor(0, 1000)).toBe('now')
+    })
+
+    it('derives a past TOID token when lookback is positive and ledger is given', () => {
+      // 1 hour at 5s/ledger = 720 ledgers.
+      // ledger 1000 - 720 = 280.
+      const expectedToid = (280n << 32n).toString()
+      expect(calculateStartingCursor(1, 1000)).toBe(`${expectedToid}-0`)
+    })
+
+    it('falls back to "now" if no ledger is available', () => {
+      expect(calculateStartingCursor(1)).toBe('now')
+      expect(calculateStartingCursor(1, null)).toBe('now')
+    })
+  })
+})
+
+describe('firstPagingTokenOfLedger', () => {
+  it('is the inverse of ledgerFromPagingToken', () => {
+    for (const ledger of [1, 512345, 64702061]) {
+      expect(ledgerFromPagingToken(firstPagingTokenOfLedger(ledger))).toBe(ledger)
+    }
+  })
+
+  it('sorts below every real trade token in its own ledger', () => {
+    // Horizon puts the transaction and operation index in the TOID's low bits,
+    // so a paging cursor at `ledger << 32` excludes nothing from that ledger —
+    // which is what lets a backfill start mid-history without losing an edge.
+    for (const token of [
+      '277893235979689985-0',
+      '277889847250190337-0',
+      `${(512345n << 32n) + 1n}-0`,
+    ]) {
+      const ledger = ledgerFromPagingToken(token)
+      const floor = firstPagingTokenOfLedger(ledger as number)
+      expect(BigInt(token.split('-')[0])).toBeGreaterThan(BigInt(floor.split('-')[0]))
+      expect(ledgerFromPagingToken(floor)).toBe(ledger)
+    }
+  })
+
+  it('refuses a sequence it cannot encode', () => {
+    expect(() => firstPagingTokenOfLedger(-1)).toThrow(RangeError)
+    expect(() => firstPagingTokenOfLedger(1.5)).toThrow(RangeError)
+    expect(() => firstPagingTokenOfLedger(Number.MAX_SAFE_INTEGER + 1)).toThrow(RangeError)
   })
 })

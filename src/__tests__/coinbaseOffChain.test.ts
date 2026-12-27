@@ -170,7 +170,7 @@ async function fakeQuery(sql: string, params: unknown[] = []) {
     const last = rows[rows.length - 1]
     return { rows: [{ price_24h_ago: first?.price ?? null, price_now: last?.price ?? null, price_change_24h: null }] }
   }
-  if (sql.includes('MAX(timestamp) as last_trade')) {
+  if (sql.includes('as last_trade')) {
     const last = rows[rows.length - 1]
     return { rows: [{ last_trade: last ? last.timestamp.toISOString() : null, input_count: String(rows.length) }] }
   }
@@ -185,8 +185,8 @@ async function fakeQuery(sql: string, params: unknown[] = []) {
       ],
     }
   }
-  if (sql.includes('COUNT(DISTINCT COALESCE(pool_id')) {
-    return { rows: [{ sources: String(new Set(rows.map((r) => r.poolId ?? 'sdex')).size) }] }
+  if (sql.includes('COUNT(DISTINCT source')) {
+    return { rows: [{ sources: String(new Set(rows.map((r) => r.source)).size) }] }
   }
   if (sql.includes('SELECT price::numeric as price, base_volume::numeric as volume')) {
     return { rows: rows.map((r) => ({ price: r.price, volume: r.baseVolume, timestamp: r.timestamp, observed_at: r.timestamp })) }

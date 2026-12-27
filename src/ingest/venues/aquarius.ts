@@ -12,6 +12,7 @@ import { config, activeNetwork, getNetworkConfig, type NetworkName } from '../..
 import { createLogger } from '../../logger'
 import type { WatchedPair } from '../../types'
 import type { VenueAdapter, VenuePricePoint } from './types'
+import { aquariusVenueDescription } from './descriptions'
 import {
   getLastPrice,
   resetLastPrice,
@@ -21,6 +22,7 @@ import {
 import { fetchWithTimeout } from '../../fetch'
 import { fetchOk, fetchFailed, type FetchResult } from '../fetchResult'
 import { recordSourceFailure, clearSourceFailure } from '../sourceFailures'
+import { recordVenueReadSuccess, recordVenueFailure } from '../../venueHeartbeat'
 
 const log = createLogger('ingester:aquarius')
 
@@ -43,7 +45,7 @@ export interface AquariusListResponse {
 }
 
 /** `price_points.source` for Aquarius, and its key in the source-failure record. */
-export const AQUARIUS_SOURCE = 'aquarius_amm'
+export const AQUARIUS_SOURCE = aquariusVenueDescription.source
 
 /**
  * Fetch Aquarius pools for a pair (#329).
@@ -136,9 +138,13 @@ export async function ingestAquariusPair(
     // #329: record it so the aggregate excludes Aquarius for this pair and
     // /status reports it, instead of the pair silently reading as "no pools".
     recordSourceFailure(AQUARIUS_SOURCE, network, pair.pairKey, fetched.error)
+    // A cycle abandoned on its own deadline (#351) is our timeout, not a poll
+    // the venue failed; lastSuccess keeps ageing, so a hang still shows (#219).
+    if (!signal?.aborted) recordVenueFailure(AQUARIUS_SOURCE, network)
     return
   }
   clearSourceFailure(AQUARIUS_SOURCE, network, pair.pairKey)
+  recordVenueReadSuccess(AQUARIUS_SOURCE, network)
 
   const pools = fetched.data
   if (pools.length === 0) return
@@ -156,8 +162,8 @@ export async function ingestAquariusPair(
 }
 
 export const aquariusAdapter: VenueAdapter<AquariusPool[], AquariusPool[]> = {
-  name: 'Aquarius',
-  kind: 'amm',
+  name: aquariusVenueDescription.name,
+  kind: aquariusVenueDescription.kind,
   source: AQUARIUS_SOURCE,
   onChain: true,
   sourceTimeCapability: { status: 'unavailable' },
@@ -165,9 +171,7 @@ export const aquariusAdapter: VenueAdapter<AquariusPool[], AquariusPool[]> = {
   type: 'Liquidity Pool',
   description: 'Aquarius AMM liquidity pools',
 
-  isEnabled(network: NetworkName): boolean {
-    return getNetworkConfig(network).aquarius?.enabled ?? false
-  },
+  isEnabled: aquariusVenueDescription.isEnabled,
 
   getPollIntervalMs(_network: NetworkName): number {
     return config.indexer.pollIntervalMs

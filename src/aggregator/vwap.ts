@@ -1,8 +1,9 @@
 import { pgPool } from '../db'
 import { config, type NetworkName } from '../config'
 import type { DecimalFormat } from '../utils/decimals'
-import { getOnChainSources } from '../ingest/venues'
+import { getOnChainSources, getVenueClassification } from '../ingest/venues'
 import { getFailedSources } from '../ingest/sourceFailures'
+import { getEnvironment } from '../environment'
 
 export const STALENESS_THRESHOLD_SECONDS = 300
 export const HIGH_CONFIDENCE_MAX_AGE_SECONDS = 30
@@ -363,8 +364,11 @@ export interface AggregatedPriceNumeric {
   vwap24h: number
   priceChange24h: number | null
   sources: number
+  /** On-chain venues left out of this price because their last read failed (#219, #329). */
+  excludedVenues: string[]
   confidence: 'high' | 'medium' | 'low' | 'unknown'
   lastTradeAgeSeconds: number | null
+  lastObservationAgeSeconds: number | null
   newestInputObservedAt: string | null
   inputCount: number
   stalenessThresholdSeconds: number
@@ -384,8 +388,11 @@ export interface AggregatedPriceString {
   vwap24h: string
   priceChange24h: string | null
   sources: number
+  /** On-chain venues left out of this price because their last read failed (#219, #329). */
+  excludedVenues: string[]
   confidence: 'high' | 'medium' | 'low' | 'unknown'
   lastTradeAgeSeconds: number | null
+  lastObservationAgeSeconds: number | null
   newestInputObservedAt: string | null
   inputCount: number
   stalenessThresholdSeconds: number
@@ -416,6 +423,7 @@ export async function getAggregatedPrice(
   const failedSources = getFailedSources(network, pairKey)
   const failedSet = new Set(failedSources)
   const healthyOnChainSources = onChainSources.filter(s => !failedSet.has(s))
+  const excludedVenues = onChainSources.filter(s => failedSet.has(s))
 
   const [vwap1m, vwap5m, vwap1h, vwap24h, sdexVwap24h, priceChange24h, ammSpotResult, lastTradeResult] = await Promise.all([
     calculateVWAPDetailed(pairKey, 1, network),
@@ -445,11 +453,23 @@ export async function getAggregatedPrice(
            ) latest`,
           [pairKey, network]
         ),
-    // Last trade timestamp and input count from healthy on-chain execution venues
+    // Last trade timestamp (from real trades with volume), newest observation of any kind, and input counts for the 1h and 24h windows from healthy on-chain execution venues
     healthyOnChainSources.length === 0
-      ? Promise.resolve({ rows: [{ last_trade: null, input_count: '0' }] })
+      ? Promise.resolve({ rows: [{ last_trade: null, last_observation: null, input_count: '0', input_count_24h: '0' }] })
       : pgPool.query(
-          `SELECT MAX(timestamp) as last_trade, COUNT(*) as input_count FROM price_points
+          `SELECT
+             MAX(COALESCE(source_time, observed_at, timestamp)) FILTER (
+               WHERE base_volume::numeric > 0
+                 AND (event_id IS NULL OR event_id NOT LIKE 'amm-snapshot-%')
+             ) as last_trade,
+             MAX(COALESCE(observed_at, timestamp)) as last_observation,
+             COUNT(*) FILTER (
+               WHERE COALESCE(observed_at, timestamp) > NOW() - INTERVAL '1 hour'
+             ) as input_count,
+             COUNT(*) FILTER (
+               WHERE COALESCE(observed_at, timestamp) > NOW() - INTERVAL '24 hours'
+             ) as input_count_24h
+           FROM price_points
            WHERE pair_key = $1 AND network = $2 AND source = ANY($3)`,
           [pairKey, network, healthyOnChainSources]
         ),
@@ -497,33 +517,53 @@ export async function getAggregatedPrice(
   }
   const volume24h = parseFloat(totalVolume24hRaw)
 
-  const sourcesResult = healthyOnChainSources.length === 0
+  // `sources` counts distinct primary venues, not pools (#649): two pools on
+  // one venue are one source, and a venue whose rows carry no pool id is
+  // itself, not "sdex". Aggregator venues (Aquarius, DeFindex) do not count
+  // toward confidence at all: they re-report other venues' liquidity, so
+  // counting one alongside the primaries it routes through would manufacture
+  // independence that is not there — the same rule net volume uses. The
+  // scope stays the healthy on-chain venues that feed this price (#652):
+  // a CEX row cannot raise confidence in a price it did not contribute to,
+  // and a venue recorded as failed is not a source until it answers again.
+  const healthyPrimarySources = healthyOnChainSources.filter(
+    (s) => getVenueClassification(s) === 'primary'
+  )
+  const sourcesResult = healthyPrimarySources.length === 0
     ? { rows: [{ sources: '0' }] }
     : await pgPool.query(
-        `SELECT COUNT(DISTINCT COALESCE(pool_id, 'sdex')) AS sources
+        `SELECT COUNT(DISTINCT source) AS sources
          FROM price_points
          WHERE pair_key = $1
            AND network = $2
            AND source = ANY($3)
            AND COALESCE(observed_at, timestamp) > NOW() - INTERVAL '1 hour'`,
-        [pairKey, network, healthyOnChainSources]
+        [pairKey, network, healthyPrimarySources]
       )
 
   const ammPriceRaw = String(ammSpotResult.rows[0]?.amm_price ?? '0')
   const ammPrice = parseFloat(ammPriceRaw)
   const lastTrade = lastTradeResult.rows[0]?.last_trade
   const lastTradeAgeSeconds = lastTrade ? Math.floor((Date.now() - new Date(lastTrade).getTime()) / 1000) : null
+  const lastObservation = lastTradeResult.rows[0]?.last_observation
+  const lastObservationAgeSeconds = lastObservation ? Math.floor((Date.now() - new Date(lastObservation).getTime()) / 1000) : null
   const sources = parseInt(sourcesResult.rows[0]?.sources ?? '0', 10)
 
-  const rawInputCount = lastTradeResult.rows[0]?.input_count
+  // Count the inputs of the window the price came from: 1h, or 24h when it fell back.
+  const usable = (r: VwapDetailedResult) => r.num > 0 && !r.stale
+  const inputRow = lastTradeResult.rows[0]
+  const rawInputCount = !usable(vwap1h) && usable(vwap24h)
+    ? inputRow?.input_count_24h ?? inputRow?.input_count
+    : inputRow?.input_count
   const inputCount = rawInputCount !== undefined
     ? parseInt(rawInputCount, 10)
     : (lastTrade ? Math.max(1, sources) : 0)
-  const newestInputObservedAt = lastTrade ? new Date(lastTrade).toISOString() : null
+  const newestInput = lastObservation ?? lastTrade
+  const newestInputObservedAt = newestInput ? new Date(newestInput).toISOString() : null
 
   const staleThreshold = options?.staleThresholdSeconds
     ?? (config as any).pricing?.staleThresholdSeconds
-    ?? parseInt(process.env.PRICE_STALE_THRESHOLD_SECONDS ?? process.env.STALENESS_BOUND_SECONDS ?? '300', 10)
+    ?? parseInt(getEnvironment().PRICE_STALE_THRESHOLD_SECONDS ?? getEnvironment().STALENESS_BOUND_SECONDS ?? '300', 10)
 
   const isString = options?.decimalFormat === 'string'
   const guardStr = (r: VwapDetailedResult) => (r.num > 0 && !r.stale ? r.raw : '0')
@@ -551,7 +591,9 @@ export async function getAggregatedPrice(
   }
 
   const isStaleByTime = lastTradeAgeSeconds !== null && lastTradeAgeSeconds >= staleThreshold
-  const stale = isStaleByTime || vwap1h.stale === true
+  // Observations without a single real trade have no trade age to judge: stale, not fresh (#648).
+  const onlySnapshots = lastTradeAgeSeconds === null && lastObservationAgeSeconds !== null
+  const stale = isStaleByTime || onlySnapshots || vwap1h.stale === true
 
   if (isString) {
     return {
@@ -567,8 +609,10 @@ export async function getAggregatedPrice(
       vwap24h: guardStr(vwap24h),
       priceChange24h: priceChange24h.raw,
       sources,
+      excludedVenues,
       confidence,
       lastTradeAgeSeconds,
+      lastObservationAgeSeconds,
       newestInputObservedAt,
       inputCount,
       stalenessThresholdSeconds: staleThreshold,
@@ -589,8 +633,10 @@ export async function getAggregatedPrice(
     vwap24h: guardNum(vwap24h),
     priceChange24h: priceChange24h.num,
     sources,
+    excludedVenues,
     confidence,
     lastTradeAgeSeconds,
+    lastObservationAgeSeconds,
     newestInputObservedAt,
     inputCount,
     stalenessThresholdSeconds: staleThreshold,

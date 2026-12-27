@@ -60,6 +60,26 @@ export const amm_snapshots_total = new Counter({
   registers: [register]
 })
 
+// A replayed batch is absorbed by the unique index, so it must be visible as
+// its own signal: without it a stuck cursor silently looks like a healthy,
+// quiet venue. `source` comes from the bounded set of venue identifiers, not
+// from an upstream payload.
+export const price_points_duplicate_total = new Counter({
+  name: 'price_points_duplicate_total',
+  help: 'Price point rows rejected as duplicates by the identity index, by source and network',
+  labelNames: ['source', 'network'],
+  registers: [register]
+})
+
+// Rows that actually landed. Kept separate from duplicate rows so a replay
+// cannot inflate the "new data" signal the way price_points_accepted_total did.
+export const price_points_inserted_total = new Counter({
+  name: 'price_points_inserted_total',
+  help: 'Price point rows inserted, by source and network',
+  labelNames: ['source', 'network'],
+  registers: [register]
+})
+
 export const price_snapshots_total = new Counter({
   name: 'price_snapshots_total',
   help: 'Total number of 1-minute price snapshots appended',
@@ -103,6 +123,15 @@ export const price_points_pruned_total = new Counter({
 export const price_points_rolled_up_total = new Counter({
   name: 'price_points_rolled_up_total',
   help: 'Total number of old price points rolled up into aggregates before pruning',
+  labelNames: ['network'],
+  registers: [register]
+})
+
+// Bounded like every other series here: one child per enabled network, so the
+// retention job's progress is visible without an unbounded dimension.
+export const price_aggregates_pruned_total = new Counter({
+  name: 'price_aggregates_pruned_total',
+  help: 'Total number of aggregate rows pruned by the price_aggregates retention job',
   labelNames: ['network'],
   registers: [register]
 })
@@ -221,9 +250,12 @@ export const horizon_rate_limit_remaining = new Gauge({
 // Ingestion health is labelled only by the finite adapter registry and the
 // two supported networks. Do not add pair or pool identifiers here: they make
 // the series count grow with user configuration and on-chain pool creation.
+// Liveness, not data progress: a venue that answers with unchanged pool state
+// still proves the ingester is alive. New rows are counted separately by
+// price_points_inserted_total, so a quiet pool never looks fresh by accident.
 export const ingest_last_success_timestamp = new Gauge({
   name: 'ingest_last_success_timestamp',
-  help: 'Unix timestamp of the last successful price write by venue and network',
+  help: 'Unix timestamp of the last successful ingestion cycle by venue and network (does not imply new rows)',
   labelNames: ['venue', 'network'],
   registers: [register],
 })
@@ -254,6 +286,13 @@ export const snapshot_retention_path = new Gauge({
   name: 'snapshot_retention_path',
   help: 'Active snapshot retention scheduler (one-hot path labels)',
   labelNames: ['path'],
+  registers: [register],
+})
+
+export const schema_missing_entities = new Gauge({
+  name: 'schema_missing_entities',
+  help: 'Number of missing database tables and columns detected by schema verification',
+  labelNames: ['kind'],
   registers: [register],
 })
 
@@ -425,6 +464,30 @@ export const db_pool_exhaustion_errors_total = new Counter({
   registers: [register],
 })
 
+/**
+ * Queries Postgres cut off by a server-side time limit (see src/db.ts):
+ * `kind="statement"` for statement_timeout (SQLSTATE 57014),
+ * `kind="idle_in_transaction"` for idle_in_transaction_session_timeout
+ * (SQLSTATE 25P03). Two fixed label values, so cardinality is bounded.
+ */
+export const db_query_timeouts_total = new Counter({
+  name: 'db_query_timeouts_total',
+  help: 'Total number of database statements or sessions cancelled by a Postgres time limit',
+  labelNames: ['kind'],
+  registers: [register],
+})
+
+/**
+ * The statement_timeout new pool connections ask for, in seconds. 0 means no
+ * limit is being requested — either it is configured off, or the server (a
+ * pooler) rejected it and the pool fell back to connecting without it.
+ */
+export const db_statement_timeout_seconds = new Gauge({
+  name: 'db_statement_timeout_seconds',
+  help: 'statement_timeout requested on new pg pool connections in seconds (0 = no limit)',
+  registers: [register],
+})
+
 let _poolMetricsUpdater: (() => void) | null = null
 
 export function setPoolMetricsUpdater(updater: () => void) {
@@ -455,6 +518,33 @@ export const mcp_errors_total = new Counter({
   name: 'mcp_errors_total',
   help: 'Total number of MCP tool errors, by error code',
   labelNames: ['code'],
+  registers: [register]
+})
+
+// ── Per-venue heartbeat gauges (Issue #219) ─────────────────────────────────
+//
+// Cardinality is (venues × networks), both bounded by configuration, so these
+// are safe to add without the label-cardinality warning that applies to pair-
+// or pool-scoped labels. See docs/ingest-metrics.md for the full rationale.
+
+export const venue_last_success_timestamp = new Gauge({
+  name: 'venue_last_success_timestamp',
+  help: 'Unix timestamp of the last successful upstream read for a venue',
+  labelNames: ['venue', 'network'],
+  registers: [register]
+})
+
+export const venue_last_write_timestamp = new Gauge({
+  name: 'venue_last_write_timestamp',
+  help: 'Unix timestamp of the last row written to price_points for a venue',
+  labelNames: ['venue', 'network'],
+  registers: [register]
+})
+
+export const venue_consecutive_failures = new Gauge({
+  name: 'venue_consecutive_failures',
+  help: 'Number of consecutive failed upstream reads for a venue (reset to 0 on success)',
+  labelNames: ['venue', 'network'],
   registers: [register]
 })
 

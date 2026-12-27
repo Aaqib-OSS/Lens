@@ -157,15 +157,131 @@ function verify(rawBody: string, header: string, secret: string): boolean {
 }
 ```
 
+## Webhook event contract
+
+Every server-side webhook delivery includes these headers:
+
+| Header | Meaning |
+| --- | --- |
+| `Content-Type` | `application/json` |
+| `X-Lens-Signature` | Lowercase hexadecimal HMAC-SHA256 of the exact raw request body, using the webhook secret |
+| `X-Lens-Event-Type` | Event type, matching the body's `type` field |
+| `X-Lens-Delivery-Id` | UUID identifying one logical delivery; it is unchanged on retries |
+
+Verify the signature against the exact raw bytes received, before parsing or
+re-serializing JSON. Compute HMAC-SHA256 with the webhook secret and compare
+the lowercase hexadecimal digest with `X-Lens-Signature` using a
+constant-time comparison. Use `X-Lens-Delivery-Id` to deduplicate retries.
+
+A threshold alert body has type `price_threshold` and retains its existing
+fields:
+
+```json
+{
+  "type": "price_threshold",
+  "network": "testnet",
+  "assetA": "XLM",
+  "assetB": "USDC",
+  "price": 0.1502,
+  "threshold": 0.15,
+  "direction": "above",
+  "timestamp": "2026-06-28T18:46:02.114Z"
+}
+```
+
+A venue-dispersion alert body has type `venue_dispersion`:
+
+```json
+{
+  "type": "venue_dispersion",
+  "pairKey": "XLM/USDC",
+  "assetA": "XLM",
+  "assetB": "USDC",
+  "network": "testnet",
+  "dispersionPct": 4.76,
+  "thresholdPct": 2,
+  "outlyingVenue": "Aquarius",
+  "outlierDeviationPct": 4.76,
+  "median": 0.15,
+  "venueCount": 3,
+  "venues": [
+    { "venue": "SDEX", "price": 0.15, "deviationPct": 0 },
+    { "venue": "AMM", "price": 0.151, "deviationPct": 0.67 },
+    { "venue": "Aquarius", "price": 0.157, "deviationPct": 4.76 }
+  ],
+  "staleVenues": [],
+  "isAmbiguous": false,
+  "timestamp": "2026-06-28T18:46:02.114Z"
+}
+```
+
+A threshold webhook currently also receives venue-dispersion alerts for its
+pair and network. Consumers must branch on `type` and ignore event types they
+do not recognize; do not assume every delivery is a threshold alert.
+
 ## Paying for the stream
 
-If the server sets `ORACLE_PAYMENT_ADDRESS`, the `/ws` stream is x402-gated
+If the server sets a payment address for your network
+(`ORACLE_PAYMENT_ADDRESS` for both, or `ORACLE_PAYMENT_ADDRESS_TESTNET` /
+`ORACLE_PAYMENT_ADDRESS_MAINNET` for one), the `/ws` stream is x402-gated
 and the first frame will be a `402` with `requirements`. Sign a payment
 with `@x402/stellar`, base64-encode it, and pass it via `ALERT_BOT_PAYMENT`
 (sent as the `X-PAYMENT` header on connect). See the
 [README payment walkthrough](../../README.md#4-nodejs--automatic-payment-with-x402fetch--x402stellar)
-for how to produce that header. On testnet (the default), gating is off and
-no payment is needed.
+for how to produce that header.
+
+A server without any payment address streams for free on both networks. When
+only one network has an address, `/ws` on the other one is refused with
+`unsupported` (`402`, close code 4002).
+
+## How Lens evaluates server-side webhooks
+
+A webhook is a subscription to a **pair**, a threshold and a direction, so it is
+checked against one value: **the price of the pair**. That is the same aggregate
+`GET /price` serves (`getAggregatedPrice` — the 1h VWAP, falling back to the 24h
+VWAP and then AMM spot). It is never checked against a single venue's tick.
+
+The rule, in full:
+
+1. **One previous value per `(pair, network)`.** It is stored in the
+   `alert_price_states` table, not in memory, so a restart resumes from the
+   last price an evaluation saw. A crossing that happened while the process was
+   restarting is still detected; the first price after a restart is not treated
+   as a fresh baseline, so no crossing is invented either.
+2. **Evaluated on a timer, not inline with ingestion.** Venue adapters report
+   prices; a per-network evaluator reads the aggregate for every pair that has
+   webhooks once per `ALERT_EVALUATION_INTERVAL_MS` (default 15s) and compares
+   it with the stored value. A single market move therefore produces at most
+   one evaluation of the pair, however many venues and pools reported it — and
+   two pools of one pair sitting on either side of the threshold no longer fire
+   on every poll, because neither pool is looked at on its own.
+3. **A split market is judged on the aggregate.** If one venue stays below the
+   line and another above it, nothing fires until the price Lens serves for the
+   pair actually crosses.
+4. **A dead band stops a hovering price from firing repeatedly.** A crossing
+   only re-arms once the price has been at least `ALERT_DEAD_BAND_BPS`
+   (default 10 bps = 0.10%) on the other side of the threshold. Without it an
+   aggregate oscillating between 0.119 and 0.121 around 0.12 would cross on
+   every sample.
+5. **A cool-down caps delivery per webhook.** The same webhook is not delivered
+   twice inside `ALERT_COOLDOWN_SECONDS` (default 300s), even if the price does
+   leave the band and cross back in. A second crossing inside the cool-down
+   window is **dropped on purpose** (disarmed without queueing), so it is not
+   delivered later when the cool-down expires. Only a successful delivery starts
+   the cool-down; if delivery fails after retries, the webhook re-arms so the
+   alert is not lost.
+6. **Testnet and mainnet are separate.** Webhooks are queried for one network,
+   pairs come from that network's registry, and the stored previous price is
+   keyed by network, so one chain's price can never fire the other's alert.
+
+The **first** observation of a pair on a network only records the price; it
+never alerts, because there is no previous price to have crossed from.
+
+Set `ALERT_EVALUATION_INTERVAL_MS`, `ALERT_DEAD_BAND_BPS` and
+`ALERT_COOLDOWN_SECONDS` in `.env` to tune this; they are documented in
+`.env.example`. The alert **body** is unchanged by all of the above — it is the
+same payload shown below, and it deliberately does not name a venue, because the
+price it reports is the pair's aggregate, not any one venue's.
 
 ## Server-side alternative: webhooks
 

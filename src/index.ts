@@ -1,15 +1,21 @@
 import 'dotenv/config'
-import Fastify from 'fastify'
+import { checkEnvironment, ensureDirectDatabaseUrl } from './environment'
+import { createLogger } from './logger'
 
-if (!process.env.DIRECT_DATABASE_URL && process.env.DATABASE_URL) {
-  process.env.DIRECT_DATABASE_URL = process.env.DATABASE_URL
-}
+const log = createLogger('startup')
+
+// Ahead of the other imports on purpose: several modules read their settings
+// while they load, and a few refuse a bad one there. Checked here, every warning
+// is out before the first of them can stop the start.
+checkEnvironment(log)
+ensureDirectDatabaseUrl()
+
+import Fastify from 'fastify'
 import { installProcessErrorHandlers } from './processErrorHandlers'
 import { config, getNetworkConfig, type NetworkName } from './config'
 import { getEnabledNetworks } from './network/enabledNetworks'
-import { createLogger } from './logger'
 import { redis } from './redis'
-import { checkDatabaseReachable, pgPool } from './db'
+import { connectAndReportTimeLimits, pgPool } from './db'
 import { assertSchemaValid } from './db/schemaVerify'
 import { applyMigrations } from './db/migrate'
 import { buildApp } from './app'
@@ -21,23 +27,39 @@ import { createAggregateQueue, startAggregateWorker, scheduleAggregateRefresh } 
 import { createSnapshotRetentionQueue, startSnapshotRetentionWorker, scheduleSnapshotRetention, pruneAllNetworks, SNAPSHOT_RETENTION_DAYS } from './jobs/snapshotRetention'
 import { createVenueReconciliationQueue, startVenueReconciliationWorker, scheduleVenueReconciliation, startInProcessVenueReconciliation } from './jobs/venueReconciliation'
 import { createRateRetentionQueue, startRateRetentionWorker, scheduleRateRetention, pruneAllRateNetworks, RATE_RETENTION_DAYS } from './jobs/lendingRateRetention'
+import { startOracleRetention } from './jobs/oracleRetention'
 import { createAuditRetentionQueue, startAuditRetentionWorker, scheduleAuditRetention, pruneAllAuditTables, AUDIT_TABLES } from './jobs/auditRetention'
+import { adminAuditRetentionJob } from './jobs/adminAuditRetention'
 import { POOL_SNAPSHOT_RETENTION_ENABLED, poolSnapshotRetentionJob } from './jobs/poolSnapshotRetention'
+import {
+  createPricePointsRetentionQueue,
+  startPricePointsRetentionWorker,
+  schedulePricePointsRetention,
+  pruneAllNetworks as pruneAllPricePointsNetworks,
+  PRICE_POINTS_RETENTION_ENABLED,
+} from './jobs/pricePointsRetention'
 import { startScheduledJob } from './jobs/scheduledJob'
 import {
   createPricePointsPartitionQueue,
   startPricePointsPartitionWorker,
   schedulePricePointsPartitionMaintenance,
   runPricePointsMaintenance,
+  ensureTodaysPricePointsPartition,
   PRICE_POINTS_RETENTION_DAYS,
 } from './jobs/pricePointsPartitionJob'
+import {
+  createPriceAggregatesRetentionQueue,
+  startPriceAggregatesRetentionWorker,
+  schedulePriceAggregatesRetention,
+  pruneAllAggregateNetworks,
+  PRICE_AGGREGATES_RETENTION_DAYS,
+} from './jobs/priceAggregatesRetention'
 import { loadPersistedPairs, getActivePairs } from './pairsRegistry'
+import { startAlertEvaluator } from './alerts/evaluator'
 import { markHealthy, recordCrash } from './ingester/restart'
 import { markBootComplete } from './health'
 import { startSep40Publisher } from './publish/publisher'
 import { setRetentionPath } from './jobs/retentionStatus'
-
-const log = createLogger('startup')
 
 // The house logger, not a throwaway Fastify instance built only to borrow one:
 // buildLogger pipes every line through redactSecrets, and a fatal handler that
@@ -77,8 +99,10 @@ async function main() {
     log.warn({ err }, 'redis unavailable, continuing without cache')
   }
 
+  // Throws if Postgres is unreachable (fatal, as before). Reading back the
+  // session time limits only ever warns — see connectAndReportTimeLimits.
   try {
-    await checkDatabaseReachable()
+    await connectAndReportTimeLimits()
   } catch (err) {
     log.error({ err }, 'postgresql unreachable')
     throw err
@@ -86,8 +110,15 @@ async function main() {
   log.info('postgresql connected')
 
   // Verify database schema matches expected tables and columns (#352)
-  await assertSchemaValid()
-  log.info('database schema verified')
+  const schemaResult = await assertSchemaValid()
+  log.info(
+    {
+      valid: schemaResult.valid,
+      missingTables: schemaResult.missingTables.length,
+      missingColumns: schemaResult.missingColumns.length,
+    },
+    schemaResult.valid ? 'database schema verified' : 'database core schema verified with non-core warnings',
+  )
 
   // ── Load persisted runtime pairs ──────────────────────────────────────────
   await loadPersistedPairs()
@@ -166,7 +197,10 @@ async function main() {
     }
   }
 
-  await safePrune()
+  // Backgrounded: after an outage this can drain millions of rows, and none of
+  // that work is needed before ingesters start writing prices again. safePrune
+  // catches and logs its own failures, so it cannot reject unhandled.
+  void safePrune()
 
   {
     let fallbackTimer: NodeJS.Timeout | undefined
@@ -248,7 +282,8 @@ async function main() {
     }
   }
 
-  await safeRatePrune()
+  // Backgrounded for the same reason as the snapshot prune above.
+  void safeRatePrune()
 
   {
     let rateRetentionQueue: ReturnType<typeof createRateRetentionQueue> | undefined
@@ -264,6 +299,12 @@ async function main() {
       setInterval(() => { void safeRatePrune() }, 60 * 60 * 1000).unref()
     }
   }
+
+  // ── Oracle comparison retention ───────────────────────────────────────────
+  // oracle_comparisons is appended on every comparison run
+  // (src/services/oracleComparison.ts). Prunes once at boot and runs hourly
+  // via BullMQ, falling back to an hourly in-process timer if Redis is down.
+  await startOracleRetention(log)
 
   // ── Audit table retention ───────────────────────────────────────────────
   // venue_dispersions, quarantined_price_points and oracle_publications are
@@ -307,6 +348,15 @@ async function main() {
     }
   }
 
+  // ── Admin audit log retention ───────────────────────────────────────────
+  // audit_logs records API key & admin credential lifecycle events and
+  // throttled failed admin auth attempts. Prune rows older than
+  // AUDIT_LOG_RETENTION_DAYS (default 90 days) on an hourly schedule via
+  // BullMQ with automatic in-process fallback when Redis is unavailable.
+  void startScheduledJob(adminAuditRetentionJob).catch(err => {
+    log.error({ err }, 'admin audit retention could not be scheduled')
+  })
+
   // ── Pool snapshot retention (opt-in) ──────────────────────────────────────
   // Off unless POOL_SNAPSHOT_RETENTION_ENABLED=true: the prune deletes rows,
   // cannot be undone, and pool_snapshots has never been pruned before (#689).
@@ -323,11 +373,62 @@ async function main() {
     log.info('pool snapshot retention disabled; set POOL_SNAPSHOT_RETENTION_ENABLED=true to prune pool_snapshots')
   }
 
-  // ── Price points partition maintenance & retention ────────────────────────
+  // ── Price points retention (roll-up + prune, opt-in) ─────────────────────
+  // Off unless PRICE_POINTS_RETENTION_ENABLED=true (#754): the job rolls raw
+  // rows older than PRICE_POINTS_RETENTION_DAYS into 1-hour price_aggregates
+  // and then deletes them, which cannot be undone, so enabling it is an
+  // operator's decision (docs/RUNBOOK.md lists what to check first). With it
+  // off, no raw row is deleted by this job.
+  //
+  // When on it follows the other retention jobs: prune once here in the
+  // background, then install the hourly BullMQ schedule; if Redis is away,
+  // fall back to a plain hourly in-process timer so losing Redis does not
+  // mean losing retention.
+  if (PRICE_POINTS_RETENTION_ENABLED) {
+    const safePricePointsPrune = async () => {
+      // Metered per network inside pruneAllPricePointsNetworks()
+      // (src/jobs/jobMetrics.ts), exactly as for the queue worker — no
+      // second wrapper here, it would double-count.
+      try {
+        const results = await pruneAllPricePointsNetworks()
+        for (const [network, res] of Object.entries(results)) {
+          if (res && (res.pruned > 0 || res.rolledUp > 0)) {
+            log.info(
+              { network, rolledUp: res.rolledUp, pruned: res.pruned, retentionDays: PRICE_POINTS_RETENTION_DAYS },
+              'rolled up and pruned raw price points older than retention window',
+            )
+          }
+        }
+      } catch (err) {
+        log.error({ err }, 'price points retention prune failed')
+      }
+    }
+
+    void safePricePointsPrune()
+
+    let pricePointsRetentionQueue: ReturnType<typeof createPricePointsRetentionQueue> | undefined
+    let pricePointsRetentionWorker: ReturnType<typeof startPricePointsRetentionWorker> | undefined
+    try {
+      pricePointsRetentionQueue = createPricePointsRetentionQueue()
+      pricePointsRetentionWorker = startPricePointsRetentionWorker()
+      await schedulePricePointsRetention(pricePointsRetentionQueue)
+      log.info('price points retention worker started')
+    } catch (err) {
+      log.warn({ err }, 'price points retention worker unavailable; falling back to hourly in-process prune')
+      await Promise.allSettled([pricePointsRetentionQueue?.close(), pricePointsRetentionWorker?.close()])
+      setInterval(() => { void safePricePointsPrune() }, 60 * 60 * 1000).unref()
+    }
+  } else {
+    log.info('price points retention disabled; set PRICE_POINTS_RETENTION_ENABLED=true to roll up and prune raw price_points')
+  }
+
+  // ── Price points partition maintenance ───────────────────────────────────
   // price_points is range-partitioned by timestamp. We pre-create future partitions
   // ahead of need so ingesters never fail on unmapped timestamp ranges. Dropping
-  // expired partitions is opt-in via PRICE_POINTS_DROP_EXPIRED=true (default: off)
-  // to safeguard raw historical records until rollups are complete (#231).
+  // expired partitions is opt-in via PRICE_POINTS_DROP_EXPIRED=true (default: off),
+  // and even then only empty partitions are dropped: one that still holds raw
+  // rows is retained and logged, because those rows cannot be proven rolled
+  // up (#754).
   const safeMaintainPartitions = async () => {
     // Metered inside runPricePointsMaintenance() (src/jobs/jobMetrics.ts),
     // exactly as for the queue worker — no second wrapper here, it would
@@ -349,7 +450,12 @@ async function main() {
     }
   }
 
-  await safeMaintainPartitions()
+  // Partition availability is the exception: an ingester cannot write a
+  // timestamp with no partition, so today's partition is ensured here, before
+  // the ingesters start. The call is time-bounded internally; the rest of the
+  // maintenance window (future partitions, expired drops) is background work.
+  await ensureTodaysPricePointsPartition()
+  void safeMaintainPartitions()
 
   {
     let partitionQueue: ReturnType<typeof createPricePointsPartitionQueue> | undefined
@@ -363,6 +469,48 @@ async function main() {
       log.warn({ err }, 'price_points partition worker unavailable; falling back to hourly in-process maintenance')
       await Promise.allSettled([partitionQueue?.close(), partitionWorker?.close()])
       setInterval(() => { void safeMaintainPartitions() }, 60 * 60 * 1000).unref()
+    }
+  }
+
+  // ── price_aggregates retention ────────────────────────────────────────────
+  // The refresher writes four rows per pair per network per minute and nothing
+  // removed them, so the table grew forever (#691). The prune keeps what the
+  // history route can still answer with — the newest rows of every series — and
+  // never touches the 1-hour rollups that raw price_points were compressed into.
+  //
+  // Same rule as snapshot retention: BullMQ is only how the prune gets scheduled,
+  // so a missing Redis falls back to a timer in this process rather than to a
+  // table nobody ever trims.
+  const safePruneAggregates = async () => {
+    try {
+      const results = await pruneAllAggregateNetworks()
+      for (const [network, res] of Object.entries(results)) {
+        if (res && res.pruned > 0) {
+          log.info(
+            { network, pruned: res.pruned, retentionDays: PRICE_AGGREGATES_RETENTION_DAYS },
+            'pruned aggregate rows older than the retention window'
+          )
+        }
+      }
+    } catch (err) {
+      log.error({ err }, 'price_aggregates prune failed')
+    }
+  }
+
+  // First prune is scheduled hourly, not awaited here: startup must not block on backlog.
+
+  {
+    let aggregatesRetentionQueue: ReturnType<typeof createPriceAggregatesRetentionQueue> | undefined
+    let aggregatesRetentionWorker: ReturnType<typeof startPriceAggregatesRetentionWorker> | undefined
+    try {
+      aggregatesRetentionQueue = createPriceAggregatesRetentionQueue()
+      aggregatesRetentionWorker = startPriceAggregatesRetentionWorker()
+      await schedulePriceAggregatesRetention(aggregatesRetentionQueue)
+      log.info('price_aggregates retention worker started')
+    } catch (err) {
+      log.warn({ err }, 'price_aggregates retention worker unavailable; falling back to hourly in-process prune')
+      await Promise.allSettled([aggregatesRetentionQueue?.close(), aggregatesRetentionWorker?.close()])
+      setInterval(() => { void safePruneAggregates() }, 60 * 60 * 1000).unref()
     }
   }
 
@@ -433,6 +581,15 @@ async function main() {
     } else {
       log.info({ network }, 'SEP-40 publication disabled; publisher not started')
     }
+
+    // #775: threshold webhooks are checked against the pair's aggregate price
+    // — the value /price serves — once per network on a short timer. Venue
+    // ticks no longer dispatch alerts, so one market move cannot fire one
+    // alert per venue, and two pools of a pair on either side of a threshold
+    // cannot fire on every poll. Its durable state is the per-(pair, network)
+    // previous price in `alert_price_states`, so a restart neither loses nor
+    // invents a crossing.
+    startAlertEvaluator(network)
   }
 
   for (const network of enabledNetworks) {

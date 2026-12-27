@@ -9,17 +9,17 @@ This document formally states the data quality guarantees provided by Lens: fres
 Lens continuously aggregates order book trades and AMM liquidity pool snapshots across Stellar networks. The following freshness bounds are enforced:
 
 ### Live Pricing Staleness Bound
-A price response is considered fresh when its newest underlying trade observation occurred within [`300`](../src/aggregator/vwap.ts#L4) seconds ([`5`](../src/aggregator/vwap.ts#L4) minutes). When the newest observation age exceeds [`300`](../src/aggregator/vwap.ts#L4) seconds, the response explicitly sets `stale: true`.
+A price response is considered fresh when its newest underlying real trade observation occurred within [`300`](../src/aggregator/vwap.ts#L4) seconds ([`5`](../src/aggregator/vwap.ts#L4) minutes). Staleness is evaluated strictly on real trade age (`lastTradeAgeSeconds`), derived from on-chain venue trades with positive base volume, using the trade's native `source_time` (falling back to `observed_at`). Pool snapshots and zero-volume tickers update observation times but do not refresh trade age. A pair that has snapshots but no real trade is `stale: true` with confidence `'unknown'`. Venues that report no volume therefore never refresh the trade age, so a pair seen only on such venues (Soroswap, Aquarius or Phoenix pools, for example) is always stale. When the trade age equals or exceeds [`300`](../src/aggregator/vwap.ts#L4) seconds (or the configured staleness threshold), the response explicitly sets `stale: true`.
 
 - **Enforcing Code**: [`src/aggregator/vwap.ts`](../src/aggregator/vwap.ts#L4) (`STALENESS_THRESHOLD_SECONDS`)
 - **Violation Behavior**: The engine returns the last observed price alongside `stale: true` and `lastTradeAgeSeconds: <age>` (exceeding [`300`](../src/aggregator/vwap.ts#L4) seconds). Confidence rating degrades to `'low'`.
 
 ### Confidence Rating Freshness Tiers
-Every pricing response carries a categorical `confidence` rating derived from observation age and venue diversity:
-- **High Confidence**: Requires an observation age under [`30`](../src/aggregator/vwap.ts#L5) seconds across at least [`2`](../src/aggregator/vwap.ts#L187) distinct sources with positive [`24`](../src/aggregator/vwap.ts#L181)h volume.
-- **Medium Confidence**: Requires an observation age under [`300`](../src/aggregator/vwap.ts#L6) seconds.
-- **Low Confidence**: Assigned when observation age equals or exceeds [`300`](../src/aggregator/vwap.ts#L6) seconds.
-- **Unknown Confidence**: Assigned when no trades have ever been recorded (`lastTradeAgeSeconds === null`).
+Every pricing response carries a categorical `confidence` rating derived from real trade age (`lastTradeAgeSeconds`) and venue diversity:
+- **High Confidence**: Requires a real trade age under [`30`](../src/aggregator/vwap.ts#L5) seconds across at least [`2`](../src/aggregator/vwap.ts#L187) distinct sources with positive [`24`](../src/aggregator/vwap.ts#L181)h volume.
+- **Medium Confidence**: Requires a real trade age under [`300`](../src/aggregator/vwap.ts#L6) seconds.
+- **Low Confidence**: Assigned when real trade age equals or exceeds [`300`](../src/aggregator/vwap.ts#L6) seconds.
+- **Unknown Confidence**: Assigned when no real trade has been recorded (`lastTradeAgeSeconds === null`).
 - **Enforcing Code**: [`src/aggregator/vwap.ts`](../src/aggregator/vwap.ts#L4)
 
 ### Venue Ingestion Liveness Window
@@ -41,7 +41,8 @@ Venue adapters report network liveness on `/venues/registry`. A venue is marked 
 ### Snapshot and Partition Retention
 - **Pool Snapshot Pruning**: Historical liquidity pool snapshots older than [`30`](../src/jobs/snapshotRetention.ts#L12) days are pruned hourly in batches of [`1000`](../src/jobs/snapshotRetention.ts#L14) rows.
 - **Price Point Partition Dropping**: Daily `price_points` partitions older than [`30`](../src/partitioning/pricePoints.ts#L5) days are dropped.
-- **Enforcing Code**: [`src/jobs/snapshotRetention.ts`](../src/jobs/snapshotRetention.ts#L12), [`src/partitioning/pricePoints.ts`](../src/partitioning/pricePoints.ts#L5)
+- **Quarantined Price Point Pruning**: Rejected rows in `quarantined_price_points` older than [`30`](../src/jobs/auditRetention.ts#L131) days (`QUARANTINED_PRICE_POINT_RETENTION_DAYS`, minimum floor [`1`](../src/jobs/auditRetention.ts#L33) day) are pruned hourly in bounded batches of [`1000`](../src/jobs/auditRetention.ts#L144) rows (`AUDIT_PRUNE_BATCH_SIZE`) across enabled networks via the BullMQ `audit-retention` worker with an hourly in-process fallback when Redis is unavailable.
+- **Enforcing Code**: [`src/jobs/snapshotRetention.ts`](../src/jobs/snapshotRetention.ts#L12), [`src/partitioning/pricePoints.ts`](../src/partitioning/pricePoints.ts#L5), [`src/jobs/auditRetention.ts`](../src/jobs/auditRetention.ts#L131)
 
 ---
 
@@ -50,6 +51,8 @@ Venue adapters report network liveness on `/venues/registry`. A venue is marked 
 ### Multi-Venue Liquidity Aggregation
 High confidence requires price observations from at least [`2`](../src/aggregator/vwap.ts#L187) distinct liquidity sources (e.g. SDEX and AMM pools). When only [`1`](../src/aggregator/vwap.ts#L187) source is active, confidence is limited to `'medium'`.
 
+The `sources` field counts distinct **primary venues** observed in the last hour, not pools: two pools on one venue are one source, and a venue whose rows carry no pool id counts as itself. Aggregator venues (Aquarius, DeFindex) never count toward `sources` or confidence — they re-report other venues' liquidity, so counting one alongside the primaries it routes through would manufacture independence that is not there, the same rule net volume uses. The count is scoped to the healthy on-chain venues that feed the aggregated price: a centralized-exchange row cannot raise confidence in a price it did not contribute to, and a venue whose latest fetch failed is not counted until it answers again.
+
 ### Statistical Outlier Rejection Thresholds
 TWAP and VWAP computations apply statistical filtering to reject manipulation spikes:
 - **Minimum Sample Count**: Outlier filtering requires at least [`4`](../src/pricing/twap.ts#L484) sample points.
@@ -57,11 +60,11 @@ TWAP and VWAP computations apply statistical filtering to reject manipulation sp
 - **Zero-IQR Rule**: When three quarters or more of the samples share one price, Q1 equals Q3 and the IQR is zero, so a pure IQR fence would collapse onto that price and reject every other sample. The minimum band keeps the fence at least [`5%`](../src/pricing/twap.ts#L487) of the median wide on each side instead: small real moves are kept, a value far from the median (for example ten times it) is still rejected, and a series of identical prices rejects nothing.
 - **Modified Z-Score**: Rejects samples with absolute score exceeding [`3.5`](../src/pricing/twap.ts#L488), using a consistency factor of [`0.6745`](../src/pricing/twap.ts#L489).
 - **Enforcing Code**: [`src/pricing/twap.ts`](../src/pricing/twap.ts#L484)
-- **Violation Behavior**: If fewer than [`4`](../src/pricing/twap.ts#L484) samples exist, filtering is bypassed (`outlierRejected` is zero). If [`0`](../src/pricing/twap.ts#L158) samples exist in the window, endpoints return zero TWAP and sample count.
+- **Violation Behavior**: If fewer than [`4`](../src/pricing/twap.ts#L484) samples exist, filtering is bypassed (`outlierRejected` is zero). If [`0`](../src/pricing/twap.ts#L158) samples exist in the window, endpoints return a null TWAP marked stale, with a sample count of zero.
 
 ### Request Window & Parameter Bounds
 - **TWAP Windows**: Window ranges from [`1`](../src/routes/price.ts#L11) to [`1440`](../src/routes/price.ts#L12) minutes (default [`60`](../src/routes/price.ts#L13) minutes), ending at the database clock. `sampleInterval` is optional and ranges from [`1`](../src/routes/price.ts#L14) to [`3600`](../src/routes/price.ts#L15) seconds: when given, prices are read on that fixed grid; when omitted, each price is weighted by the exact time it was in force (continuous mode), and the response reports `sampleIntervalSeconds` as `null`.
-- **TWAP Carry-In**: The last price before the window covers the window start only if it was observed at most [`3`](../src/pricing/twap.ts#L51) window lengths, and never more than [`180`](../src/pricing/twap.ts#L53) minutes, before the window start. An older price is not used: with no price in the window either, the response is the empty one (zero TWAP and sample count) rather than an old price.
+- **TWAP Carry-In**: The last price before the window covers the window start only if it was observed at most [`3`](../src/pricing/twap.ts#L51) window lengths, and never more than [`180`](../src/pricing/twap.ts#L53) minutes, before the window start. An older price is not used: with no price in the window either, the response is the empty one (null TWAP, stale, sample count zero) rather than an old price.
 - **VWAP Windows**: Window ranges from [`1`](../src/routes/price.ts#L17) to [`1440`](../src/routes/price.ts#L18) minutes (default [`60`](../src/routes/price.ts#L19) minutes).
 - **Price History Limits**: Bucket count is capped at [`1000`](../src/api/rest.ts#L25) buckets (default [`100`](../src/api/rest.ts#L24) buckets).
 - **Screener Pair Limits**: Pair count defaults to [`20`](../src/services/screener.ts#L16) and is clamped between [`1`](../src/services/screener.ts#L109) and [`100`](../src/services/screener.ts#L17).
@@ -131,6 +134,8 @@ When a data quality guarantee is breached, Lens behaves deterministically:
 | `snapshot_retention_days` | [`30`](../src/jobs/snapshotRetention.ts#L12) | days | [`src/jobs/snapshotRetention.ts:12`](../src/jobs/snapshotRetention.ts#L12) | Retention window for historical pool snapshots |
 | `snapshot_retention_batch_size` | [`1000`](../src/jobs/snapshotRetention.ts#L14) | rows | [`src/jobs/snapshotRetention.ts:14`](../src/jobs/snapshotRetention.ts#L14) | Row limit for batch snapshot pruning statements |
 | `price_points_retention_days` | [`30`](../src/partitioning/pricePoints.ts#L5) | days | [`src/partitioning/pricePoints.ts:5`](../src/partitioning/pricePoints.ts#L5) | Retention window before daily partition drops |
+| `QUARANTINED_PRICE_POINT_RETENTION_DAYS` | [`30`](../src/jobs/auditRetention.ts#L131) | days | [`src/jobs/auditRetention.ts:131`](../src/jobs/auditRetention.ts#L131) | Retention window for `quarantined_price_points` (floor: [`1`](../src/jobs/auditRetention.ts#L33) day) |
+| `AUDIT_PRUNE_BATCH_SIZE` | [`1000`](../src/jobs/auditRetention.ts#L144) | rows | [`src/jobs/auditRetention.ts:144`](../src/jobs/auditRetention.ts#L144) | Row limit for bounded audit retention delete batches |
 | `min_outlier_samples` | [`4`](../src/pricing/twap.ts#L484) | samples | [`src/pricing/twap.ts:484`](../src/pricing/twap.ts#L484) | Minimum samples required for statistical outlier rejection |
 | `iqr_multiplier` | [`1.5`](../src/pricing/twap.ts#L485) | factor | [`src/pricing/twap.ts:485`](../src/pricing/twap.ts#L485) | Interquartile range multiplier for outlier fence |
 | `iqr_min_band_ratio` | [`0.05`](../src/pricing/twap.ts#L487) | fraction of median | [`src/pricing/twap.ts:487`](../src/pricing/twap.ts#L487) | Minimum half-width of the IQR fence, so a zero IQR does not reject every differing price |

@@ -52,11 +52,15 @@ const { configMock } = vi.hoisted(() => {
   }
 })
 
-vi.mock('../config', () => configMock)
+vi.mock('../config', () => ({ ...configMock, getEnvironment: () => ({}), getEnvironmentValue: () => undefined }))
 vi.mock('../db', () => ({
   pgPool: { query: vi.fn().mockResolvedValue({ rows: [] }) },
   prisma: { oraclePublication: { create: vi.fn().mockResolvedValue({}) } },
-  upsertPricePoints: vi.fn(),
+  upsertPricePoints: vi.fn().mockImplementation((points: any[]) => ({
+    inserted: points,
+    duplicate: [],
+    quarantined: [],
+  })),
 }))
 vi.mock('../aggregator/vwap', () => ({ getAggregatedPrice: vi.fn() }))
 vi.mock('../ingest/venues/runner', () => ({ sleep: async () => {} }))
