@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import Fastify from 'fastify'
 
-const { mockQuery, mockGetActivePairs } = vi.hoisted(() => ({
+const { mockQuery, mockGetActivePairs, mockGetNetworkConfig } = vi.hoisted(() => ({
   mockQuery: vi.fn(),
   mockGetActivePairs: vi.fn(),
+  mockGetNetworkConfig: vi.fn(),
 }))
 
 vi.mock('../db', () => ({
@@ -13,6 +14,14 @@ vi.mock('../db', () => ({
 vi.mock('../pairsRegistry', () => ({
   getActivePairs: mockGetActivePairs,
 }))
+
+vi.mock('../config', async () => {
+  const actual = await vi.importActual<typeof import('../config')>('../config')
+  return {
+    ...actual,
+    getNetworkConfig: mockGetNetworkConfig,
+  }
+})
 
 import { registerBenchmarkRoutes } from '../routes/benchmark'
 
@@ -26,6 +35,7 @@ async function buildApp() {
 describe('GET /benchmark/:asset', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mockGetNetworkConfig.mockReturnValue({ pegged: [] })
   })
 
   it('returns 404 if the pair is not watched', async () => {
@@ -171,5 +181,41 @@ describe('GET /benchmark/:asset', () => {
       averageDeviationBp: null,
       sampleCount: 0,
     })
+  })
+
+  it('measures deviation from the configured target price for the actual pair', async () => {
+    mockGetActivePairs.mockReturnValue([
+      {
+        pairKey: 'EURC/EUR',
+        assetA: { code: 'EURC', issuer: 'GISSUER' },
+        assetB: { code: 'EUR', issuer: null },
+      },
+    ])
+    mockGetNetworkConfig.mockReturnValue({
+      pegged: [{
+        asset: { code: 'EURC', issuer: 'GISSUER' },
+        target: 'EUR',
+        targetPrice: 0.92,
+      }],
+    })
+    mockQuery.mockResolvedValue({
+      rows: [{
+        latest_price: '0.92',
+        avg_price: '0.92',
+        max_deviation_bps: '100',
+        min_deviation_bps: '-50',
+        max_abs_deviation_bps: '100',
+        sample_count: '2',
+      }],
+    })
+
+    const app = await buildApp()
+    const res = await app.inject({ method: 'GET', url: '/benchmark/EURC?target=EUR' })
+
+    expect(res.statusCode).toBe(200)
+    const data = res.json()
+    expect(data.currentDeviationBp).toBeCloseTo(0)
+    expect(data.rolling24h.averageDeviationBp).toBeCloseTo(0)
+    expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining('$3::numeric'), ['EURC/EUR', 'testnet', 0.92])
   })
 })
