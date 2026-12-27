@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { prisma } from '../db'
 import { config, activeNetwork, type NetworkName } from '../config'
-import { getOnChainSources } from '../ingest/venues'
+import { getOnChainSources, registeredVenues } from '../ingest/venues'
 import '../middleware/network'
 import { findWatchedPair } from '../utils/watchedPair'
 import { getEnvironment } from '../environment'
@@ -163,6 +163,9 @@ export async function registerPremiumRoutes(app: FastifyInstance) {
     const orient = (price: Rational): Rational => (reversed ? invert(price) : price)
 
     const onChainSources = getOnChainSources()
+    const cexSources = registeredVenues
+      .map(({ adapter }) => adapter.source)
+      .filter((source) => !onChainSources.includes(source))
 
     try {
       // 1. Most recent on-chain price point
@@ -175,29 +178,22 @@ export async function registerPremiumRoutes(app: FastifyInstance) {
         orderBy: { timestamp: 'desc' },
       })
 
-      // 2. Newest CEX price point per source. `distinct` on source with
-      // timestamp-desc ordering bounds the read to one row per CEX source
-      // instead of loading the pair's whole off-chain history to keep the
-      // first row of each source.
-      const cexRows = await prisma.pricePoint.findMany({
-        where: {
-          network,
-          pairKey: pair.pairKey,
-          source: { notIn: onChainSources },
-        },
-        distinct: ['source'],
-        orderBy: [{ source: 'asc' }, { timestamp: 'desc' }],
-      })
-
-      // The distinct read already returns one row per source; keeping the
-      // first row per source here too makes the reduction independent of
-      // row order if that ever changes.
-      const latestByCex = new Map<string, typeof cexRows[0]>()
-      for (const row of cexRows) {
-        if (!latestByCex.has(row.source)) {
-          latestByCex.set(row.source, row)
-        }
-      }
+      // 2. Newest price point of each registered CEX, one read per CEX, so the
+      // (network, pairKey, source, observedAt) index finds each row without
+      // walking the pair's history. Newest goes by `observedAt`, the time Lens
+      // read the quote, because a CEX can report one `timestamp` for several
+      // quotes. The age of a price still counts from its `timestamp`.
+      const cexRows = (
+        await Promise.all(
+          cexSources.map((source) =>
+            prisma.pricePoint.findMany({
+              where: { network, pairKey: pair.pairKey, source },
+              orderBy: { observedAt: 'desc' },
+              take: 1,
+            }),
+          ),
+        )
+      ).flat()
 
       // Pick the CEX with the highest price in the requested direction
       // (best bid). In the reversed direction that is the lowest stored
@@ -205,7 +201,7 @@ export async function registerPremiumRoutes(app: FastifyInstance) {
       // highest stored price and inverting it would quote the worst bid.
       let bestCex: typeof cexRows[0] | null = null
       let bestCexPrice: Rational | null = null
-      for (const pt of latestByCex.values()) {
+      for (const pt of cexRows) {
         const parsed = parsePrice(pt.price)
         const oriented = parsed && parsed.num > 0n ? orient(parsed) : null
         if (

@@ -170,7 +170,7 @@ export interface paths {
         };
         /**
          * Get on-chain vs CEX price premium and spread
-         * @description Returns the on-chain price, the best CEX price, the spread in basis points, both sources, and both timestamps, quoted in the requested direction: asking for the pair reversed inverts both prices and the spread sign follows. A pair that is not watched is a 404 (`unwatched_pair`); refuses to answer with a 400 when a watched pair's either side is missing or older than the configured staleness bound.
+         * @description Returns the on-chain price, the best CEX price, the spread in basis points, both sources, and both timestamps, quoted in the requested direction. The best CEX is the one with the highest price in that direction, so a pair and its reverse can name different exchanges and the reversed spread is not simply the other sign. A pair that is not watched is a 404 (`unwatched_pair`); refuses to answer with a 400 when a watched pair's either side is missing or older than the configured staleness bound.
          */
         get: operations["getPremium"];
         put?: never;
@@ -2089,7 +2089,7 @@ export interface components {
         PremiumResponse: {
             assetA: string;
             assetB: string;
-            /** @description The resolved watched pair's key. Prices are quoted in the requested direction (assetB per assetA); a request opposite the pair's configured order returns both prices inverted. */
+            /** @description The resolved watched pair's key. Prices are quoted in the requested direction (assetB per assetA); a request opposite the pair's configured order inverts the stored prices and can name a different CEX. */
             pairKey: string;
             network: string;
             onChain: components["schemas"]["PremiumPricePoint"];

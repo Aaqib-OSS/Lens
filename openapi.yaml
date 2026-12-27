@@ -550,11 +550,12 @@ paths:
       description: >-
         Returns the on-chain price, the best CEX price, the spread in basis
         points, both sources, and both timestamps, quoted in the requested
-        direction: asking for the pair reversed inverts both prices and the
-        spread sign follows. A pair that is not watched is a 404
-        (`unwatched_pair`); refuses to answer with a 400 when a watched
-        pair's either side is missing or older than the configured
-        staleness bound.
+        direction. The best CEX is the one with the highest price in that
+        direction, so a pair and its reverse can name different exchanges and
+        the reversed spread is not simply the other sign. A pair that is not
+        watched is a 404 (`unwatched_pair`); refuses to answer with a 400
+        when a watched pair's either side is missing or older than the
+        configured staleness bound.
       security: []
       parameters:
         - name: assetA
@@ -5783,7 +5784,8 @@ components:
           description: >-
             The resolved watched pair's key. Prices are quoted in the
             requested direction (assetB per assetA); a request opposite the
-            pair's configured order returns both prices inverted.
+            pair's configured order inverts the stored prices and can name a
+            different CEX.
         network:
           type: string
         onChain:
