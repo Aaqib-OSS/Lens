@@ -412,6 +412,17 @@ describe('GraphQL trade-cost queries (#683)', () => {
       expect(mocks.orderbookCall).not.toHaveBeenCalled()
     })
 
+    it('counts a fragment each time it is spread, with the fragments inside it', async () => {
+      const body = await post(app, `
+        { ...Outer ...Outer }
+        fragment Outer on Query { ...Inner }
+        fragment Inner on Query { ${aliases(3)} }
+      `)
+
+      expect(body.errors[0].message).toContain('Query selects 6 expensive fields')
+      expect(mocks.query).not.toHaveBeenCalled()
+    })
+
     it('allows a handful of trade-cost selections in one round-trip', async () => {
       const body = await post(app, `{ ${aliases(2)} }`)
 

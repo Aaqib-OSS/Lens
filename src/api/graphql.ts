@@ -41,7 +41,7 @@ import { computeSpreads, SpreadsInputError } from '../routes/spreads'
 import { priceEmitter, PRICE_PUBLISHED, type PricePublishedEvent } from '../events'
 import { HISTORY_INTERVAL_SECONDS, MAX_HISTORY_POINTS } from './history'
 import { getMaxGraphQLQueryDepth, queryDepthValidationRules, costlyRootFieldValidationRules } from './queryDepth'
-import { getMaxGraphQLQueryCost, calculateQueryComplexity } from './queryComplexity'
+import { getMaxGraphQLQueryCost, queryCostValidationRules } from './queryComplexity'
 import { findPair as resolveWatchedPair } from './pairLookup'
 import { getDepth, getImpact } from '../pricing/depth'
 import { computeBook, parseBookQuery, BookInputError } from '../routes/book'
@@ -1069,6 +1069,8 @@ export function getRootFieldNames(document: DocumentNode, operationName?: string
       } else if (sel.kind === 'FragmentSpread') {
         const frag = fragments.get(sel.name.value)
         if (frag?.selectionSet) {
+          // One look at a fragment is enough: spreading it again adds no new name.
+          fragments.delete(sel.name.value)
           collect(frag.selectionSet)
         }
       }
@@ -1779,6 +1781,8 @@ export async function registerGraphQL(app: FastifyInstance, uiOptions: GraphQLUi
       // Aliases do not add depth, so the trade-cost queries need their own
       // bound on how many times one document may select them.
       ...costlyRootFieldValidationRules(operationName),
+      // The other root fields that read data share one budget per document.
+      ...queryCostValidationRules(maxQueryCost, operationName),
     ],
     errorFormatter: formatGraphQLErrors,
     path: '/graphql',
@@ -1807,26 +1811,8 @@ export async function registerGraphQL(app: FastifyInstance, uiOptions: GraphQLUi
     },
   })
 
-  // Enforce GraphQL query cost/complexity limits before any resolver runs (#361)
+  // Enforce per-route scopes for GraphQL queries (#618)
   app.graphql.addHook('preExecution', async (_schema, document, context, variables) => {
-    const cost = calculateQueryComplexity(
-      document,
-      (variables as any)?.operationName,
-      (variables as any) ?? null,
-    )
-    if (cost > maxQueryCost) {
-      throw new ErrorWithProps(
-        `Query cost ${cost} (complexity ${cost}) exceeds the maximum allowed cost (complexity) of ${maxQueryCost}.`,
-        {
-          code: 'QUERY_COMPLEXITY_LIMIT_EXCEEDED',
-          cost,
-          maxCost: maxQueryCost,
-          complexity: cost,
-          maxComplexity: maxQueryCost,
-        },
-      )
-    }
-
     const apiKey = (context as any)?.apiKey ?? (context?.reply?.request as any)?.apiKey ?? (context as any)?.request?.apiKey
     if (!apiKey) return
 
@@ -1845,22 +1831,8 @@ export async function registerGraphQL(app: FastifyInstance, uiOptions: GraphQLUi
     }
   })
 
-  // Enforce GraphQL query cost/complexity limits for subscriptions too (#361)
+  // Enforce per-route scopes for GraphQL subscriptions (#618)
   app.graphql.addHook('preSubscriptionExecution', async (_schema, document, context) => {
-    const cost = calculateQueryComplexity(document)
-    if (cost > maxQueryCost) {
-      throw new ErrorWithProps(
-        `Query cost ${cost} (complexity ${cost}) exceeds the maximum allowed cost (complexity) of ${maxQueryCost}.`,
-        {
-          code: 'QUERY_COMPLEXITY_LIMIT_EXCEEDED',
-          cost,
-          maxCost: maxQueryCost,
-          complexity: cost,
-          maxComplexity: maxQueryCost,
-        },
-      )
-    }
-
     const apiKey = (context as any)?.apiKey ?? (context?.reply?.request as any)?.apiKey ?? (context as any)?.request?.apiKey
     if (!apiKey) return
 

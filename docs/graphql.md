@@ -137,7 +137,8 @@ without adding depth, so a query such as `a: book(...) b: book(...) ...` could
 otherwise trigger hundreds of Horizon and Postgres round-trips in one request.
 A document may select at most **5** of the costly fields (`depth`, `impact`,
 `book`, `tvl`, `tvlHistory`) in total, counting aliases and fields reached through inline
-fragments and fragment spreads. A larger document is rejected before any resolver runs:
+fragments and fragment spreads. A larger document is rejected before any
+resolver runs:
 
 ```json
 {
@@ -149,42 +150,28 @@ fragments and fragment spreads. A larger document is rejected before any resolve
 }
 ```
 
-## Query cost (complexity) limit
+### Query cost limit
 
-Depth and the costly-field count bound shape, not total work. GraphQL aliases let
-one document name `getPrice`, `getBestRoute` or `getPriceHistory` many times
-without adding depth, so a single request could otherwise run dozens of cache
-reads, aggregate computations and route calculations behind one HTTP
-rate-limit token.
+Each of the other root fields that read data costs **10**: `getPrice`,
+`getBestRoute`, `getPriceHistory`, `pairs`, `oracle`, `screener`, `volumes` and
+`spreads`. `listPairs`, `priceUpdated` and introspection cost nothing. One
+operation may cost at most **100**, configurable with `GRAPHQL_MAX_QUERY_COST`
+as a positive integer at server startup. An invalid value prevents startup.
 
-Lens therefore computes a **cost** for every parsed document before execution.
-Costs are declared in one place, `src/api/queryComplexity.ts`
-(`GRAPHQL_FIELD_COSTS`):
+As with the costly fields, every selection counts: aliases, fields in inline
+fragments, each spread of a named fragment, and fields with `@skip` or
+`@include` whatever their condition says. An operation over the maximum is
+rejected before any resolver runs:
 
-| Field | Cost |
-|---|---|
-| `getPrice` | 10 |
-| `getBestRoute` | 10 |
-| `getPriceHistory` | 10 |
-
-Every other field costs 0. Each independently executed selection (including
-aliases and fields reached through inline fragments and named fragment spreads)
-adds its field's cost. The cost of a document is the sum over the selected
-operation; named fragments that are not spread, or spreads guarded by
-`@skip`/`@include` that evaluate to false, are not counted. Variables are
-resolved when the directives are evaluated.
-
-The default maximum document cost is **100**, configurable at startup with
-`GRAPHQL_MAX_QUERY_COST` (also accepted: `GRAPHQL_MAX_QUERY_COMPLEXITY`) as a
-positive integer. An invalid value prevents startup. A document whose cost
-exceeds the budget is rejected before any resolver runs with an error such as
-`Query cost 110 (complexity 110) exceeds the maximum allowed cost (complexity) of 100.`
-
-This limit complements the depth limit, the costly-field alias limit and the
-HTTP rate limiter: depth bounds nesting, the costly-field count bounds
-`depth`/`impact`/`book`/`tvl`/`tvlHistory`, the cost limit bounds the three
-price/history fields, and the rate limiter still counts HTTP requests.
-
+```json
+{
+  "errors": [
+    {
+      "message": "Query costs 110, which exceeds the maximum of 100 per request. Split it into several requests."
+    }
+  ]
+}
+```
 
 ---
 
