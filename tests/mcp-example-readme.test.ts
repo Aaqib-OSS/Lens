@@ -1,8 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { SpendBudget } from '../src/mcp/budget'
+import { PaymentLedger } from '../src/mcp/ledger'
 import { LENS_GET_SPREADS_TOOL_NAME, LENS_GET_VOLUMES_TOOL_NAME } from '../src/mcp/marketTools'
-import { LENS_GET_SPREADS_ARGUMENTS_SCHEMA, LENS_GET_VOLUMES_ARGUMENTS_SCHEMA } from '../src/mcp/toolSchemas'
+import { BazaarMcpServer, type McpServerConfig } from '../src/mcp/server'
+import {
+  LENS_GET_ASSET_ARGUMENTS_SCHEMA,
+  LENS_GET_SPREADS_ARGUMENTS_SCHEMA,
+  LENS_GET_VOLUMES_ARGUMENTS_SCHEMA,
+  LENS_LIST_ASSETS_ARGUMENTS_SCHEMA,
+} from '../src/mcp/toolSchemas'
 
 /**
  * Drift guard for examples/mcp-server/README.md (#769).
@@ -97,24 +106,47 @@ describe('MCP example README settings drift guard', () => {
 })
 
 /**
- * #929: the page said "eight tools" and listed eight, while the server has
- * ten. `lens_get_volumes` and `lens_get_spreads` were missing, so somebody
- * who built an agent from the page did not learn that they exist.
+ * #929: somebody who builds an agent from the page learns from its table which
+ * tools exist, so the table has a row for every tool the server can advertise.
+ * The tools are read from the server; only their number is kept here.
  */
 
-/** The ten tools the server can advertise (src/mcp/server.ts, ListTools handler). */
-const TEN_TOOLS = [
-  'bazaar_search',
-  'paid_call',
-  'payment_budget',
-  'lens_get_price',
-  'lens_quote',
-  'lens_list_pairs',
-  'lens_get_pools',
-  'lens_screen_pairs',
-  LENS_GET_VOLUMES_TOOL_NAME,
-  LENS_GET_SPREADS_TOOL_NAME,
-]
+/** What examples/mcp-server/run.ts gives the server. */
+const exampleConfig = {
+  fetchWithPayment: fetch,
+  budget: new SpendBudget({ perCallMax: '$1.00', dailyCeiling: '$10.00' }),
+  paymentLedger: new PaymentLedger(),
+  paidCallAllowlist: [],
+}
+
+/**
+ * Every setting of the server: `Required` makes a new one a type error until it
+ * is here. Listing the tools reads none of Lens's data, so `{}` stands for it.
+ */
+const fullConfig: Required<McpServerConfig> = {
+  ...exampleConfig,
+  priceQueries: {} as never,
+  dataQueries: {} as never,
+  quoteQueries: {} as never,
+  marketQueries: {} as never,
+  assetQueries: {} as never,
+  bazaarFetch: {},
+  limits: {},
+  resources: [],
+}
+
+/** The names of the tools that a server with this configuration advertises. */
+async function toolsAdvertisedWith(config: McpServerConfig): Promise<string[]> {
+  const server = new BazaarMcpServer(config) as any
+  let listTools: any
+  server.server.setRequestHandler = (schema: unknown, handler: unknown) => {
+    if (schema === ListToolsRequestSchema) listTools = handler
+  }
+  server.setupHandlers()
+  return (await listTools()).tools.map((tool: { name: string }) => tool.name)
+}
+
+const TOOLS = await toolsAdvertisedWith(fullConfig)
 
 /** The rows of the "Tools" table of the page: tool name to the cells after it. */
 export function toolRowsIn(readme: string): Map<string, string[]> {
@@ -142,36 +174,25 @@ function codeWordsIn(text: string): string[] {
 
 describe('MCP example README tools table (#929)', () => {
   const readme = readFileSync(readmePath, 'utf8')
-  const serverSource = readFileSync(
-    fileURLToPath(new URL('../src/mcp/server.ts', import.meta.url)),
-    'utf8',
-  )
 
-  it('the ten names are the tools the server code names', () => {
-    expect(new Set(TEN_TOOLS).size).toBe(10)
-    expect(LENS_GET_VOLUMES_TOOL_NAME).toBe('lens_get_volumes')
-    expect(LENS_GET_SPREADS_TOOL_NAME).toBe('lens_get_spreads')
-    // The three tools defined in server.ts itself are named there as text.
-    for (const name of ['bazaar_search', 'paid_call', 'payment_budget']) {
-      expect(serverSource).toContain(`name: '${name}'`)
-    }
-    // The server adds the two market tools to the list it advertises.
-    expect(serverSource).toContain('tools.push(...lensMarketToolDefinitions())')
+  it('the server of the example advertises the three tools the page names for it', async () => {
+    expect(await toolsAdvertisedWith(exampleConfig)).toEqual(['bazaar_search', 'paid_call', 'payment_budget'])
+    expect(readme).toMatch(/exactly three\s+tools: `bazaar_search`, `paid_call` and `payment_budget`\./)
   })
 
-  it('has a row for each of the ten tools, and no other row', () => {
-    expect(toolsWithoutRow(TEN_TOOLS, readme)).toEqual([])
-    expect([...toolRowsIn(readme).keys()].sort()).toEqual([...TEN_TOOLS].sort())
+  it('has a row for each tool the server can advertise, and no other row', () => {
+    expect(toolsWithoutRow(TOOLS, readme)).toEqual([])
+    expect([...toolRowsIn(readme).keys()].sort()).toEqual([...TOOLS].sort())
   })
 
-  it.each(TEN_TOOLS)('fails when the row of %s is removed', (name) => {
+  it.each(TOOLS)('fails when the row of %s is removed', (name) => {
     const edited = readme
       .split(/\r?\n/)
       .filter((line) => !line.startsWith(`| \`${name}\` |`))
       .join('\n')
     expect(edited).not.toBe(readme)
 
-    expect(toolsWithoutRow(TEN_TOOLS, edited)).toEqual([name])
+    expect(toolsWithoutRow(TOOLS, edited)).toEqual([name])
   })
 
   it('every row has the four columns filled', () => {
@@ -182,12 +203,10 @@ describe('MCP example README tools table (#929)', () => {
   })
 
   it('gives the right numbers in the text', () => {
-    expect(readme).toContain('The server can advertise ten tools')
-    expect(readme).not.toContain('eight tools')
-    expect(readme).toMatch(/The seven `lens_\*`\s+tools/)
-    expect(readme).not.toMatch(/The five `lens_\*`/)
-    const lensTools = TEN_TOOLS.filter((name) => name.startsWith('lens_'))
-    expect(lensTools).toHaveLength(7)
+    expect(readme).toContain('The server can advertise twelve tools')
+    expect(TOOLS).toHaveLength(12)
+    expect(readme).toMatch(/The nine `lens_\*`\s+tools/)
+    expect(TOOLS.filter((name) => name.startsWith('lens_'))).toHaveLength(9)
     // The example itself still shows exactly three tools.
     expect(readme).toMatch(/sees exactly three\s+tools/)
   })
@@ -218,6 +237,16 @@ describe('MCP example README tools table (#929)', () => {
     // Bare codes only: the schema refuses nothing by shape, but its text says so.
     expect(description).toContain('not `CODE:ISSUER`')
     expect(shape.asset.description).toContain('Not CODE:ISSUER')
+  })
+
+  it.each([
+    ['lens_list_assets', LENS_LIST_ASSETS_ARGUMENTS_SCHEMA],
+    ['lens_get_asset', LENS_GET_ASSET_ARGUMENTS_SCHEMA],
+  ] as const)('the row of %s says of each argument whether it is required', (name, schema) => {
+    const description = toolRowsIn(readme).get(name)![0]
+    for (const [argument, type] of Object.entries(schema.shape)) {
+      expect(description).toContain(`${type.isOptional() ? 'optional' : 'required'} \`${argument}\``)
+    }
   })
 
   it('names the default window of each tool as the code does', () => {

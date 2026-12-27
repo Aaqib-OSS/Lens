@@ -123,9 +123,10 @@ export async function registerAssetRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
+      // Lumens have no issuer: a code that comes with one is always an issued asset.
       const isXlm =
-        parsedCode.toUpperCase() === 'XLM' ||
-        parsedCode.toUpperCase() === 'NATIVE'
+        parsedIssuer === null &&
+        (parsedCode.toUpperCase() === 'XLM' || parsedCode.toUpperCase() === 'NATIVE')
 
       if (isXlm) {
         const meta = await resolveAssetMetadata({ code: 'XLM', issuer: null }, network)

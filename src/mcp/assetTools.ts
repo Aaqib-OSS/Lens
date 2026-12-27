@@ -15,9 +15,9 @@ import type { AssetId } from '../types.js'
 
 /**
  * #768 — asset codes are not unique on Stellar: anyone can issue a token named
- * `USDC`. The only thing that identifies an asset is its full 56-character
- * issuer address, and the only way to tell whether an issuer is legitimate is
- * its home domain and `stellar.toml`.
+ * `USDC`. An asset is its code together with its full 56-character issuer
+ * address, so an agent has to be able to ask which issuers Lens tracks and what
+ * the `stellar.toml` at an issuer's home domain lists.
  *
  * REST answers this through `GET /assets` and `GET /assets/:code`. These two
  * read-only MCP tools are the pure half of that same surface: argument
@@ -180,6 +180,16 @@ const assetMetadataOutputSchema = {
   additionalProperties: false,
 } as const
 
+/**
+ * What `verified` says and what it does not, for the descriptions of both tools.
+ * The check itself is `resolveAssetMetadata` in `src/services/assetMetadata.ts`.
+ */
+const VERIFIED_NOTICE =
+  'verified means only that the stellar.toml at the home domain set on the issuer\'s account has a ' +
+  '[[CURRENCIES]] entry with the asset\'s code (letter case ignored) that names this issuer or no issuer: ' +
+  'the issuer chooses that domain and Lens does not check who runs it, so verified does not say that an ' +
+  'asset is genuine, safe or worth anything. Lumens have no issuer and are always verified. '
+
 export function lensAssetToolDefinitions() {
   return [
     {
@@ -194,7 +204,9 @@ export function lensAssetToolDefinitions() {
         'An asset code alone is NOT sufficient to establish identity on Stellar: anyone can issue a token ' +
         'called "USDC". Always inspect the full issuer address, homeDomain, tomlUrl, verified, and ' +
         'verification.checkComplete together before selecting an asset for lens_get_price, lens_quote, or ' +
-        'any downstream action. Never treat an unverified asset as verified. Stop and report ambiguity ' +
+        'any downstream action. ' +
+        VERIFIED_NOTICE +
+        'Never treat an unverified asset as verified. Stop and report ambiguity ' +
         'rather than assuming legitimacy when verified is false, homeDomain is null, or checkComplete is ' +
         'false (which means the upstream verification lookup did not finish). ' +
         'Results are bounded by the server output limits; if the response reports truncated: true, narrow ' +
@@ -219,16 +231,19 @@ export function lensAssetToolDefinitions() {
         'Look up metadata and stellar.toml verification status for a single Stellar asset on one network — ' +
         'the exact fields returned by GET /assets/:code. Read-only and free. ' +
         'Use this tool when you already have an asset code (and ideally its full 56-character G... issuer ' +
-        'address, either via the issuer argument or CODE:ISSUER) and need to check whether that specific ' +
-        'issuer is verified before acting on it. Use lens_list_assets instead when you do not yet know ' +
-        'which assets or issuers Lens tracks. ' +
+        'address, either via the issuer argument or CODE:ISSUER) and need the home domain and verification ' +
+        'status of that specific asset before acting on it. With an issuer it also answers for an asset ' +
+        'that Lens does not track, so an answer alone does not say that the asset exists. ' +
+        'Use lens_list_assets instead when you do not yet know which assets or issuers Lens tracks. ' +
         'An asset code alone is NOT unique on Stellar: if multiple tracked assets share a code and issuer ' +
         'is omitted, this tool returns the first matching tracked asset, matching GET /assets/:code. ' +
         'Always pass the full issuer address when disambiguating, or call lens_list_assets with code to ' +
         'inspect every tracked issuer. Always inspect issuer, homeDomain, tomlUrl, verified, and ' +
-        'verification.checkComplete. Never present an unverified asset as verified. Stop rather than ' +
+        'verification.checkComplete. ' +
+        VERIFIED_NOTICE +
+        'Never present an unverified asset as verified. Stop rather than ' +
         'assuming an asset is legitimate when verified is false, verification.checkComplete is false, ' +
-        'homeDomain is null, or the tool returns ERR_NO_RESULTS (not found).',
+        'homeDomain is null, or the tool returns ERR_NO_RESULTS (Lens tracks no asset with that code).',
       inputSchema: zodToToolInputSchema(LENS_GET_ASSET_ARGUMENTS_SCHEMA),
       outputSchema: {
         type: 'object',
@@ -291,9 +306,8 @@ export async function readLensAsset(
   queries: LensAssetQueries,
 ): Promise<LensAssetToolOutcome> {
   const network: NetworkName = args.network ?? queries.activeNetwork
-  const rawCode = args.code
 
-  let parsedCode = rawCode.trim()
+  let parsedCode = args.code.trim()
   let parsedIssuer: string | null = args.issuer?.trim() ?? null
 
   if (parsedCode.includes(':')) {
@@ -308,9 +322,10 @@ export async function readLensAsset(
     parsedIssuer = null
   }
 
+  // Lumens have no issuer: a code that comes with one is always an issued asset.
   const isXlm =
-    parsedCode.toUpperCase() === 'XLM' ||
-    parsedCode.toUpperCase() === 'NATIVE'
+    parsedIssuer === null &&
+    (parsedCode.toUpperCase() === 'XLM' || parsedCode.toUpperCase() === 'NATIVE')
 
   if (isXlm) {
     const meta = await queries.resolveAssetMetadata({ code: 'XLM', issuer: null }, network)
@@ -338,10 +353,9 @@ export async function readLensAsset(
   }
 
   if (!matched) {
-    const safeCode = rawCode.length > 80 ? `${rawCode.slice(0, 80)}...` : rawCode
     return failure(
       MCP_ERROR_CODES.ERR_NO_RESULTS,
-      `Asset "${safeCode}" not found on ${network}`,
+      `Asset "${parsedCode}" not found on ${network}`,
     )
   }
 

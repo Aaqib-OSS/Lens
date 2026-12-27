@@ -54,7 +54,6 @@ import {
 } from './marketTools.js';
 import {
   LENS_LIST_ASSETS_TOOL_NAME,
-  LENS_GET_ASSET_TOOL_NAME,
   callLensAssetTool,
   isLensAssetToolName,
   lensAssetToolDefinitions,

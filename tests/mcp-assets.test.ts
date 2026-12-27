@@ -434,6 +434,66 @@ describe('lens_get_asset vs GET /assets/:code', () => {
   })
 })
 
+// ── What an answer says ───────────────────────────────────────────────────────
+
+describe('lens asset MCP tools — what an answer says', () => {
+  it('says in both descriptions what verified means and what it does not', async () => {
+    const tools = (await buildServer().listTools()) as { name: string; description: string }[]
+    for (const name of ['lens_list_assets', 'lens_get_asset']) {
+      const description = tools.find((tool) => tool.name === name)!.description
+      expect(description).toContain("means only that the stellar.toml at the home domain set on the issuer's account")
+      expect(description).toContain("the asset's code (letter case ignored) that names this issuer or no issuer")
+      expect(description).toContain('Lens does not check who runs it')
+    }
+  })
+
+  it.each([
+    ['this issuer', true, `issuer = "${VERIFIED_ISSUER}"`],
+    ['no issuer', true, ''],
+    ['another issuer', false, `issuer = "${SECOND_ISSUER}"`],
+  ])('a stellar.toml entry for the code that names %s gives verified %s', async (_named, verified, issuerLine) => {
+    mockLoadAccount.mockResolvedValue({ id: VERIFIED_ISSUER, home_domain: 'issuer.example' })
+    mockAssetsCall.mockResolvedValue({ records: [] })
+    mockSsrfSafeFetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => `[[CURRENCIES]]\ncode = "usdc"\n${issuerLine}`,
+    })
+
+    const asset = await callToolJson(buildServer(), 'lens_get_asset', { code: 'USDC', issuer: VERIFIED_ISSUER })
+
+    expect(mockSsrfSafeFetch.mock.calls[0][0]).toBe('https://issuer.example/.well-known/stellar.toml')
+    expect(asset.verified).toBe(verified)
+    expect(asset.verification.checkComplete).toBe(true)
+  })
+
+  it('answers XLM with an issuer as that issued asset, and as lumens only without one', async () => {
+    mockMixedIssuersHorizon()
+    const server = buildServer()
+    const app = await buildRestApp()
+    const rest = (await app.inject({ method: 'GET', url: `/assets/XLM:${SECOND_ISSUER}` })).json()
+    await app.close()
+    expect(await callToolJson(server, 'lens_get_asset', { code: `XLM:${SECOND_ISSUER}` })).toEqual(rest)
+
+    for (const args of [{ code: 'XLM', issuer: SECOND_ISSUER }, { code: `XLM:${SECOND_ISSUER}` }]) {
+      expect(await callToolJson(server, 'lens_get_asset', args)).toMatchObject({
+        code: 'XLM',
+        issuer: SECOND_ISSUER,
+        homeDomain: 'unverified.example',
+        verified: false,
+      })
+    }
+    for (const args of [{ code: 'XLM', issuer: 'native' }, { code: 'XLM:native' }]) {
+      expect(await callToolJson(server, 'lens_get_asset', args)).toMatchObject({
+        code: 'XLM',
+        issuer: null,
+        homeDomain: 'stellar.org',
+        verified: true,
+      })
+    }
+  })
+})
+
 // ── Argument validation & error handling ──────────────────────────────────────
 
 describe('lens asset MCP tools — validation and errors', () => {
@@ -504,6 +564,22 @@ describe('lens asset MCP tools — validation and errors', () => {
     const payload = JSON.parse(extraColon.content[0].text)
     expect(payload.code).toBe('ERR_BAD_REQUEST')
     expect(payload.reason).toMatch(/'code'/)
+  })
+
+  it('rejects a code that is not 1 to 12 letters or digits before it looks anything up', async () => {
+    const server = buildServer()
+    for (const args of [
+      { code: 'THIRTEENCHARS', issuer: VERIFIED_ISSUER },
+      { code: 'US-DC', issuer: VERIFIED_ISSUER },
+      { code: `:${VERIFIED_ISSUER}` },
+    ]) {
+      const response = await server.callTool('lens_get_asset', args)
+      expect(response.isError, `expected error for ${JSON.stringify(args)}`).toBe(true)
+      const payload = JSON.parse(response.content[0].text)
+      expect(payload.code).toBe('ERR_BAD_REQUEST')
+      expect(payload.reason).toMatch(/'code'.*1 to 12 letters or digits/)
+    }
+    expect(mockLoadAccount).not.toHaveBeenCalled()
   })
 
   it('rejects unrecognized arguments rather than ignoring them', async () => {

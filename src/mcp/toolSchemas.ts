@@ -181,7 +181,7 @@ export const LENS_LIST_ASSETS_ARGUMENTS_SCHEMA = z
       .trim()
       .min(1, 'code cannot be empty')
       .optional()
-      .describe('Optional asset code filter (case-insensitive), e.g. USDC or XLM.'),
+      .describe('Optional asset code filter (case-insensitive), e.g. USDC, or XLM for lumens.'),
     verified: z
       .boolean()
       .optional()
@@ -222,15 +222,15 @@ export const LENS_GET_ASSET_ARGUMENTS_SCHEMA = z
           });
           return;
         }
-        if (parts[0].trim().length === 0) {
+        if (!/^[A-Za-z0-9]{1,12}$/.test(parts[0].trim())) {
           ctx.addIssue({
             code: 'custom',
-            message: 'code cannot be empty',
+            message: 'Asset code must be 1 to 12 letters or digits',
           });
         }
       })
       .describe(
-        'Required asset code (e.g. USDC, XLM, or native) or canonical CODE:ISSUER form with a single colon.',
+        'Required asset code of 1 to 12 letters or digits (e.g. USDC, or XLM or native for lumens), or canonical CODE:ISSUER form with a single colon.',
       ),
     issuer: issuerArg,
     network: networkArg,

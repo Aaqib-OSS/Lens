@@ -100,12 +100,21 @@ tools implemented in `src/mcp/assetTools.ts`:
 | Tool | Arguments | Mirrors | Purpose |
 | --- | --- | --- | --- |
 | `lens_list_assets` | `network?` (`testnet` \| `mainnet`), `code?`, `verified?` (boolean) | `GET /assets` | Lists tracked assets with full 56-character issuer addresses, home domains, `stellar.toml` URLs, verification status, and provenance. `verified: false` explicitly filters for unverified assets only. Bounded by `MCP_MAX_PAGE_LIMIT` and `MCP_MAX_RESULT_BYTES`. |
-| `lens_get_asset` | `code` (required, `CODE` or `CODE:ISSUER`), `issuer?` (56-char `G...` or `native`), `network?` (`testnet` \| `mainnet`) | `GET /assets/:code` | Checks metadata and `stellar.toml` verification status for a single asset. If multiple tracked assets share a code and `issuer` is omitted, returns the first matching tracked asset (matching REST). Returns `ERR_NO_RESULTS` when unknown. |
+| `lens_get_asset` | `code` (required, `CODE` or `CODE:ISSUER`), `issuer?` (56-char `G...` or `native`), `network?` (`testnet` \| `mainnet`) | `GET /assets/:code` | Checks metadata and `stellar.toml` verification status for a single asset. If multiple tracked assets share a code and `issuer` is omitted, returns the first matching tracked asset (matching REST), or `ERR_NO_RESULTS` when Lens tracks no asset with that code. With a full `issuer` it answers for exactly that asset, whether Lens tracks it or not. |
 
 Asset codes are not unique on Stellar: always inspect the full issuer address,
 `homeDomain`, `verified`, and `verification.checkComplete` before assuming an
 asset is legitimate, and pass the full `issuer` (or inspect all issuers with
 `lens_list_assets({ code })`) when disambiguating.
+
+`verified` means only that the `stellar.toml` at the home domain set on the
+issuer's account has a `[[CURRENCIES]]` entry with the asset's code (letter case
+ignored) that names this issuer or no issuer: the issuer chooses that domain and
+Lens does not check who runs it, so `verified` does not say that an asset is
+genuine, safe or worth anything. Lumens have no issuer and are always
+`verified`. While `verification.checkComplete` is `false`, a step of the lookup
+did not finish: `verified` can then come from an earlier lookup, or be `false`
+only because the answer is not known.
 
 ## Configuration
 
