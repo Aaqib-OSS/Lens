@@ -122,7 +122,7 @@ export const ERROR_CODES = {
   INVALID_NETWORK: 'INVALID_NETWORK',
   /** /premium: a price input was too old to use. */
   STALE_DATA: 'STALE_DATA',
-  /** /premium: the on-chain price was not positive. */
+  /** /premium: the on-chain price or the best exchange price was not positive. */
   INVALID_PRICE: 'INVALID_PRICE',
   /** /premium: an unexpected server-side fault. */
   INTERNAL_ERROR: 'INTERNAL_ERROR',

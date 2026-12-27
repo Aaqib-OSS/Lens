@@ -114,6 +114,32 @@ describe('GraphQL query depth limit', () => {
     expect(compareOracles).not.toHaveBeenCalled()
   })
 
+  it('counts a fragment inside a fragment, in whatever order the document defines them', async () => {
+    const operation = `query Nested { first: oracle(asset: "XLM") { ...Sources } second: oracle(asset: "USDC") { status ...Sources } }`
+    const outer = 'fragment Sources on OracleComparison { oracles { ...Source } }'
+    const inner = 'fragment Source on OracleSource { name }'
+
+    for (const document of [[operation, outer, inner], [inner, outer, operation]]) {
+      const response = await post(app, document.join('\n'))
+      expect(response.body.errors[0].message).toBe('Query depth 3 exceeds the maximum allowed depth of 2.')
+    }
+    expect(compareOracles).not.toHaveBeenCalled()
+  })
+
+  it('exempts introspection in a named fragment at the operation root and measures the fields beside it', async () => {
+    const introspection = await post(app, `
+      query Introspection { ...Schema }
+      fragment Schema on Query { __schema { queryType { name } } }
+    `)
+    const mixed = await post(app, `
+      query Mixed { ...Schema }
+      fragment Schema on Query { __schema { queryType { name } } oracle(asset: "XLM") { oracles { name } } }
+    `)
+
+    expect(introspection.body.data.__schema.queryType.name).toBe('Query')
+    expect(mixed.body.errors[0].message).toBe('Query depth 3 exceeds the maximum allowed depth of 2.')
+  })
+
   it('measures only the operation selected by operationName in a multi-operation document', async () => {
     const response = await post(app, `
       query Shallow { listPairs }

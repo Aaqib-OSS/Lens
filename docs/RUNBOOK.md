@@ -356,7 +356,7 @@ symptoms:
 |---|---|---|
 | Bad `DATABASE_URL` | Process never starts | log `fatal startup error`, exit 1 |
 | `DATABASE_URL` unset with `NODE_ENV=production` | Process never starts | `[config] DATABASE_URL is required in production`, exit 1 |
-| `GRAPHQL_MAX_QUERY_DEPTH` or `PRICE_POINTS_RETENTION_DAYS` not a positive number | Process never starts | an error that names the variable, exit 1 |
+| `GRAPHQL_MAX_QUERY_DEPTH`, `GRAPHQL_MAX_QUERY_COST` or `PRICE_POINTS_RETENTION_DAYS` not a positive number | Process never starts | an error that names the variable, exit 1 |
 | Bad `REDIS_URL` | Runs, uncached | boot warn `redis unavailable, continuing without cache`; `X-Cache: MISS` forever on `/price` |
 | `ORACLE_PAYMENT_ADDRESS` unset | Payment gating silently off — **gated data served free** | log `x402 gating disabled`; no 402s from `/price` |
 | `ADMIN_TOKEN` unset | Admin surface unusable (by design) | every `POST/DELETE /admin/keys` and `/admin/usage*` → **401** `code: admin_unauthorized` (`isAdminAuthorized`, `src/api/auth.ts`), counted in `admin_auth_failures_total` on `GET /metrics` |

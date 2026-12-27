@@ -88,11 +88,20 @@ export class FeedUnavailableError extends Error {
   }
 }
 
-/** The write was submitted and did not succeed. */
+/** The write did not succeed, or nothing confirmed that it did. */
 export class FeedWriteError extends Error {
-  constructor(message: string) {
+  /**
+   * Hash of the transaction, known once it is signed and kept so the write can
+   * be looked up from the log line and the `failed` audit row (#756). It names
+   * the transaction; on its own it does not say that the transaction landed.
+   * Null when the failure came before the signature (simulation, signing).
+   */
+  readonly txHash: string | null
+
+  constructor(message: string, txHash: string | null = null) {
     super(message)
     this.name = 'FeedWriteError'
+    this.txHash = txHash
   }
 }
 
@@ -254,8 +263,9 @@ export class ContractSep40Feed implements Sep40Feed {
   async report(input: ReportInput): Promise<ReportReceipt> {
     const client = await this.client()
     const assetId = input.asset.kind === 'stellar' ? input.asset.contractId : input.asset.symbol
+    let tx: AssembledTransaction<unknown> | undefined
     try {
-      const tx = await client.report({
+      tx = await client.report({
         asset: assetToSpecArg(input.asset),
         price: input.price,
         timestamp: input.timestamp,
@@ -270,21 +280,40 @@ export class ContractSep40Feed implements Sep40Feed {
       // NOT_FOUND shape has none, and the union has to be narrowed for TS (and
       // for the operator reading the message) to agree on that.
       const ledger = response && 'ledger' in response ? Number(response.ledger) : null
+      // The tx hash is logged on every path that knows one (#756) — success
+      // and finalized-failure alike — before anything downstream (audit
+      // insert included) gets a chance to throw and bury it.
+      const txHash = sent.sendTransactionResponse?.hash ?? null
       if (response && String(response.status) !== 'SUCCESS') {
+        log.error(
+          { contract: this.contractId, network: this.network, asset: assetId, txHash, ledger, status: String(response.status) },
+          'SEP-40 report finalized unsuccessfully'
+        )
         throw new FeedWriteError(
-          `report for ${assetId} at ${input.timestamp} finalized as ${response.status} in ledger ${ledger ?? 'unknown'} (tx ${sent.sendTransactionResponse?.hash ?? 'unknown'}); re-run the diagnostic events against Soroban RPC with that hash to see why`
+          `report for ${assetId} at ${input.timestamp} finalized as ${response.status} in ledger ${ledger ?? 'unknown'} (tx ${txHash ?? 'unknown'}); re-run the diagnostic events against Soroban RPC with that hash to see why`,
+          txHash
         )
       }
-      const receipt: ReportReceipt = {
-        txHash: sent.sendTransactionResponse?.hash ?? null,
-        ledger,
-      }
-      log.info({ contract: this.contractId, network: this.network, ...receipt }, 'SEP-40 report finalized')
+      const receipt: ReportReceipt = { txHash, ledger }
+      log.info(
+        { contract: this.contractId, network: this.network, txHash: receipt.txHash, ledger: receipt.ledger },
+        'SEP-40 report finalized'
+      )
       return receipt
     } catch (err) {
       if (err instanceof FeedWriteError) throw err
+      // `signAndSend` signs, sends and then asks for the result, and any of
+      // these can throw. Once the transaction is signed its hash is known and
+      // kept: the write may or may not have landed, and the hash is how to
+      // look it up. Before that there is none, and the log says so with null.
+      const txHash = tx?.signed?.hash().toString('hex') ?? null
+      log.error(
+        { contract: this.contractId, network: this.network, asset: assetId, txHash, err },
+        'SEP-40 report ended without a confirmed result'
+      )
       throw new FeedWriteError(
-        `report to ${this.contractId} on ${this.network} failed for ${assetId} at ${input.timestamp}: ${(err as Error).message}`
+        `report to ${this.contractId} on ${this.network} failed for ${assetId} at ${input.timestamp}: ${(err as Error).message}`,
+        txHash
       )
     }
   }

@@ -293,7 +293,7 @@ function resolveNativeXlm(): AssetMetadata {
  *
  * Verification rules:
  * - XLM is native and verified by definition.
- * - An issued asset is verified if and only if the issuer's stellar.toml lists the asset in [[CURRENCIES]].
+ * - An issued asset is verified if and only if the issuer's stellar.toml lists its code and issuer in [[CURRENCIES]].
  * - An absent stellar.toml yields 'unverified'; failed lookups are marked incomplete.
  * - Complete responses are cached for the configured TTL; failures use a short TTL.
  */
@@ -413,9 +413,8 @@ export async function resolveAssetMetadata(
         const matched = currencies.find(c => {
           if (!c || typeof c.code !== 'string') return false
           if (c.code.toUpperCase() !== code.toUpperCase()) return false
-          // If issuer is specified in the currency, verify exact match
-          if (typeof c.issuer === 'string' && c.issuer !== issuer) return false
-          return true
+          // SEP-1: the entry of a Stellar asset names its issuer
+          return c.issuer === issuer
         })
 
         if (matched) {

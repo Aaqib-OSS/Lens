@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import Fastify from 'fastify'
 
-const { mockFindFirst, mockFindMany } = vi.hoisted(() => ({
+const { mockFindFirst, mockFindMany, mockFindWatchedPair } = vi.hoisted(() => ({
   mockFindFirst: vi.fn(),
   mockFindMany: vi.fn(),
+  mockFindWatchedPair: vi.fn(),
 }))
 
 vi.mock('../db', () => ({
@@ -14,6 +15,18 @@ vi.mock('../db', () => ({
     },
   },
 }))
+
+vi.mock('../utils/watchedPair', () => ({
+  findWatchedPair: mockFindWatchedPair,
+}))
+
+// The watched pair in its configured order: stored prices are
+// assetB-per-assetA (USDC per XLM), pairKey is the sorted key rows carry.
+const WATCHED_PAIR = {
+  assetA: { code: 'XLM', issuer: null },
+  assetB: { code: 'USDC', issuer: null },
+  pairKey: 'USDC/XLM',
+}
 
 import { registerPremiumRoutes } from '../routes/premium'
 import { registerNetworkSelector } from '../middleware/network'
@@ -30,6 +43,10 @@ describe('GET /premium/:assetA/:assetB', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     delete process.env.PREMIUM_STALENESS_SECONDS
+    mockFindWatchedPair.mockImplementation((a: string, b: string) => {
+      const codes = [a, b].map(x => x.split(':')[0].toUpperCase()).sort()
+      return codes[0] === 'USDC' && codes[1] === 'XLM' ? WATCHED_PAIR : undefined
+    })
   })
 
   it('fresh data: returns 200 with correct prices, sources, timestamps, and spreadBps', async () => {
@@ -178,50 +195,54 @@ describe('GET /premium/:assetA/:assetB', () => {
       timestamp: freshTime,
     })
 
-    // Three CEX sources: Binance at 0.104, Coinbase at 0.108, Kraken at 0.102
-    mockFindMany.mockResolvedValue([
+    // Three CEX sources: Gate.io at 0.104, Coinbase at 0.108, KuCoin at 0.102
+    const stored = [
       {
         id: 'pt-cb-new',
         network: 'testnet',
         assetA: 'XLM',
         assetB: 'USDC',
         pairKey: 'USDC/XLM',
-        source: 'coinbase',
+        source: 'coinbase_cex',
         price: 0.108,
         timestamp: freshTime,
       },
       {
-        id: 'pt-binance-new',
+        id: 'pt-gateio-new',
         network: 'testnet',
         assetA: 'XLM',
         assetB: 'USDC',
         pairKey: 'USDC/XLM',
-        source: 'binance',
+        source: 'Gate.io',
         price: 0.104,
         timestamp: freshTime,
       },
       {
-        id: 'pt-kraken-new',
+        id: 'pt-kucoin-new',
         network: 'testnet',
         assetA: 'XLM',
         assetB: 'USDC',
         pairKey: 'USDC/XLM',
-        source: 'kraken',
+        source: 'KuCoin',
         price: 0.102,
         timestamp: freshTime,
       },
-      // older row for binance with a higher historical price that should be ignored because it is not its most recent
+      // older row for Gate.io with a higher historical price that should be ignored because it is not its most recent
       {
-        id: 'pt-binance-old',
+        id: 'pt-gateio-old',
         network: 'testnet',
         assetA: 'XLM',
         assetB: 'USDC',
         pairKey: 'USDC/XLM',
-        source: 'binance',
+        source: 'Gate.io',
         price: 0.200,
         timestamp: new Date(now.getTime() - 30_000),
       },
-    ])
+    ]
+    // Answers as the table does: the rows of one source, newest first, up to `take`.
+    mockFindMany.mockImplementation(async ({ where, take }) =>
+      stored.filter(row => row.source === where.source).slice(0, take),
+    )
 
     const app = await buildApp()
     const res = await app.inject({
@@ -231,7 +252,7 @@ describe('GET /premium/:assetA/:assetB', () => {
 
     expect(res.statusCode).toBe(200)
     const body = res.json()
-    expect(body.cex.source).toBe('coinbase')
+    expect(body.cex.source).toBe('coinbase_cex')
     expect(body.cex.price).toBe(0.108)
   })
 
@@ -416,5 +437,204 @@ describe('GET /premium/:assetA/:assetB', () => {
     expect(res.statusCode).toBe(400)
     const body = res.json()
     expect(body.stale).toBe('onChain')
+  })
+
+  it('unwatched pair: returns 404 unwatched_pair without querying price data', async () => {
+    const app = await buildApp()
+    const res = await app.inject({
+      method: 'GET',
+      url: '/premium/XLM/EURC?network=testnet',
+    })
+
+    expect(res.statusCode).toBe(404)
+    expect(res.json()).toEqual({
+      error: 'Pair XLM/EURC not watched on testnet',
+      code: 'unwatched_pair',
+    })
+    expect(mockFindFirst).not.toHaveBeenCalled()
+    expect(mockFindMany).not.toHaveBeenCalled()
+  })
+
+  it('watched pair with no price data: still 400 STALE_DATA, not 404', async () => {
+    mockFindFirst.mockResolvedValue(null)
+    mockFindMany.mockResolvedValue([])
+
+    const app = await buildApp()
+    const res = await app.inject({
+      method: 'GET',
+      url: '/premium/XLM/USDC?network=testnet',
+    })
+
+    expect(res.statusCode).toBe(400)
+    const body = res.json()
+    expect(body.code).toBe('STALE_DATA')
+    expect(body.stale).toBe('both')
+  })
+
+  it('CEX read is bounded to the newest row per source for the resolved pairKey', async () => {
+    const now = new Date()
+    mockFindFirst.mockResolvedValue({
+      id: 'pt-1',
+      network: 'testnet',
+      assetA: 'XLM',
+      assetB: 'USDC',
+      pairKey: 'USDC/XLM',
+      source: 'SDEX',
+      price: 0.10,
+      timestamp: now,
+    })
+    mockFindMany.mockResolvedValue([
+      {
+        id: 'pt-2',
+        network: 'testnet',
+        assetA: 'XLM',
+        assetB: 'USDC',
+        pairKey: 'USDC/XLM',
+        source: 'binance',
+        price: 0.105,
+        timestamp: now,
+      },
+    ])
+
+    const app = await buildApp()
+    const res = await app.inject({
+      method: 'GET',
+      url: '/premium/XLM/USDC?network=testnet',
+    })
+
+    expect(res.statusCode).toBe(200)
+    expect(res.json().pairKey).toBe('USDC/XLM')
+    expect(mockFindWatchedPair).toHaveBeenCalledTimes(1)
+    expect(mockFindWatchedPair).toHaveBeenCalledWith('XLM', 'USDC', 'testnet')
+    expect(mockFindFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ network: 'testnet', pairKey: 'USDC/XLM' }),
+      }),
+    )
+    // One read of a single row for each registered CEX. These three are all
+    // the reads there are, so no on-chain venue is read as a CEX.
+    const reads = mockFindMany.mock.calls.map(([args]) => args)
+    expect(reads).toHaveLength(3)
+    for (const source of ['KuCoin', 'Gate.io', 'coinbase_cex']) {
+      expect(reads).toContainEqual({
+        where: { network: 'testnet', pairKey: 'USDC/XLM', source },
+        orderBy: { observedAt: 'desc' },
+        take: 1,
+      })
+    }
+  })
+
+  it('reversed direction: inverts both prices and flips the spreadBps sign', async () => {
+    const now = new Date()
+    mockFindFirst.mockResolvedValue({
+      id: 'pt-1',
+      network: 'testnet',
+      assetA: 'XLM',
+      assetB: 'USDC',
+      pairKey: 'USDC/XLM',
+      source: 'SDEX',
+      price: '0.10',
+      timestamp: now,
+    })
+    mockFindMany.mockResolvedValue([
+      {
+        id: 'pt-2',
+        network: 'testnet',
+        assetA: 'XLM',
+        assetB: 'USDC',
+        pairKey: 'USDC/XLM',
+        source: 'binance',
+        price: '0.105',
+        timestamp: now,
+      },
+    ])
+
+    const app = await buildApp()
+    const res = await app.inject({
+      method: 'GET',
+      url: '/premium/USDC/XLM?network=testnet',
+    })
+
+    expect(res.statusCode).toBe(200)
+    const body = res.json()
+    expect(body.assetA).toBe('USDC')
+    expect(body.assetB).toBe('XLM')
+    expect(body.pairKey).toBe('USDC/XLM')
+    // Stored USDC-per-XLM inverted to XLM-per-USDC.
+    expect(body.onChain.price).toBe(10)
+    expect(body.cex.price).toBeCloseTo(1 / 0.105, 12)
+    // ((1/0.105 - 1/0.10) / (1/0.10)) * 10000 = -476.19 bps: the mirror of
+    // the +500 bps the same rows give in the configured direction.
+    expect(body.spreadBps).toBe(-476.19)
+  })
+
+  it('best CEX follows the requested direction: highest stored canonically, lowest stored reversed', async () => {
+    const now = new Date()
+    mockFindFirst.mockResolvedValue({
+      id: 'pt-onchain',
+      network: 'testnet',
+      assetA: 'XLM',
+      assetB: 'USDC',
+      pairKey: 'USDC/XLM',
+      source: 'SDEX',
+      price: '0.10',
+      timestamp: now,
+    })
+    mockFindMany.mockResolvedValue([
+      {
+        id: 'pt-cb',
+        network: 'testnet',
+        assetA: 'XLM',
+        assetB: 'USDC',
+        pairKey: 'USDC/XLM',
+        source: 'coinbase',
+        price: '0.108',
+        timestamp: now,
+      },
+      {
+        id: 'pt-binance',
+        network: 'testnet',
+        assetA: 'XLM',
+        assetB: 'USDC',
+        pairKey: 'USDC/XLM',
+        source: 'binance',
+        price: '0.104',
+        timestamp: now,
+      },
+      {
+        id: 'pt-kraken',
+        network: 'testnet',
+        assetA: 'XLM',
+        assetB: 'USDC',
+        pairKey: 'USDC/XLM',
+        source: 'kraken',
+        price: '0.102',
+        timestamp: now,
+      },
+    ])
+
+    const app = await buildApp()
+
+    const forward = await app.inject({
+      method: 'GET',
+      url: '/premium/XLM/USDC?network=testnet',
+    })
+    expect(forward.statusCode).toBe(200)
+    expect(forward.json().cex.source).toBe('coinbase')
+    expect(forward.json().cex.price).toBe(0.108)
+    expect(forward.json().spreadBps).toBe(800)
+
+    const reversed = await app.inject({
+      method: 'GET',
+      url: '/premium/USDC/XLM?network=testnet',
+    })
+    expect(reversed.statusCode).toBe(200)
+    // Kraken's 0.102 inverts to the highest XLM-per-USDC bid; inverting
+    // coinbase's highest stored price would quote the worst bid instead.
+    expect(reversed.json().cex.source).toBe('kraken')
+    expect(reversed.json().cex.price).toBeCloseTo(1 / 0.102, 12)
+    expect(reversed.json().onChain.price).toBe(10)
+    // ((1/0.102 - 10) / 10) * 10000 = -196.08 bps
+    expect(reversed.json().spreadBps).toBe(-196.08)
   })
 })

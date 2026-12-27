@@ -455,14 +455,17 @@ list) all saying "nothing happened". Columns: `network`, `pairKey`,
 `reason`, `txHash`, `errorMessage`, `createdAt`.
 
 A failed write is recorded the same way a success is and the loop continues with
-the next pair: the number Lens meant to publish, the venues behind it, and why it
-did not land is exactly what an operator needs at 3 a.m. A feed Lens cannot
-**read** is different — `FeedUnavailableError` aborts the cycle and the loop
-backs off (10 s, doubling, capped at 60 s), because "we could not check what is
-already on chain" means the deviation and monotonicity promises cannot be kept.
+the next pair: the number Lens meant to publish, the venues behind it, and what
+went wrong is exactly what an operator needs at 3 a.m. A `failed` row has a
+`txHash` once the transaction was signed. Look it up on chain: Lens also writes
+`failed` when it could not learn the result, and such a transaction can have
+landed. A feed Lens cannot **read** is different — `FeedUnavailableError` aborts
+the cycle and the loop backs off (10 s, doubling, capped at 60 s), because "we
+could not check what is already on chain" means the deviation and monotonicity
+promises cannot be kept.
 
-`npm run db:migrate` (`prisma migrate dev`) creates the table; this repo
-has no migrations directory.
+`npm run db:migrate` (`prisma migrate dev`) creates the table from the
+migrations in `prisma/migrations`.
 
 ---
 

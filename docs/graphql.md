@@ -36,6 +36,9 @@ Lens exposes a high-performance GraphQL API alongside its REST interface, powere
 | **GraphiQL Browser IDE** | HTTP GET | `http://localhost:3002/graphiql` | Interactive in-browser GraphQL explorer with auto-completion. |
 | **GraphQL Subscription Endpoint** | WebSocket (`ws://` / `wss://`) | `ws://localhost:3002/graphql` | Real-time streaming price updates over WebSocket using `graphql-transport-ws`. |
 
+The `query` of a request is GraphQL text. A syntax tree in its place is answered
+with HTTP 400 and `The query must be GraphQL text.`
+
 > [!IMPORTANT]
 > **WebSocket Subprotocol Requirement**: The subscription server requires the modern **@graphql-transport-ws** subprotocol (the standard implemented by [`graphql-ws`](https://github.com/enisdenjo/graphql-ws)). Legacy Apollo `subscriptions-transport-ws` is **not** supported and will be rejected during connection initialization.
 
@@ -145,6 +148,29 @@ resolver runs:
   "errors": [
     {
       "message": "Query selects 6 expensive fields (depth, impact, book, tvl, tvlHistory), which exceeds the maximum of 5 per request. Split it into several requests."
+    }
+  ]
+}
+```
+
+### Query cost limit
+
+Each of the other root fields that read data costs **10**: `getPrice`,
+`getBestRoute`, `getPriceHistory`, `pairs`, `oracle`, `screener`, `volumes` and
+`spreads`. `listPairs`, `priceUpdated` and introspection cost nothing. One
+operation may cost at most **100**, configurable with `GRAPHQL_MAX_QUERY_COST`
+as a positive integer at server startup. An invalid value prevents startup.
+
+As with the costly fields, every selection counts: aliases, fields in inline
+fragments, each spread of a named fragment, and fields with `@skip` or
+`@include` whatever their condition says. An operation over the maximum is
+rejected before any resolver runs:
+
+```json
+{
+  "errors": [
+    {
+      "message": "Query costs 110, which exceeds the maximum of 100 per request. Split it into several requests."
     }
   ]
 }

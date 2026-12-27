@@ -110,7 +110,7 @@ shows a key value, a real account address or a real host.
 
 ## Tools
 
-The server can advertise ten tools. Which ones a given process actually
+The server can advertise twelve tools. Which ones a given process actually
 advertises depends on what its host wired up, so the last column matters:
 
 | Tool | What it does | Spends? | When it appears |
@@ -125,9 +125,11 @@ advertises depends on what its host wired up, so the last column matters:
 | `lens_screen_pairs` | Ranks watched pairs by volume, 24h change, price or liquidity, with filters for each. Takes an optional `network`, `limit`, `cursor` and filter arguments. | No | Only when the host supplies Lens data. `run.ts` does not, so the example does not advertise it |
 | `lens_get_volumes` | How much of one asset was traded, per venue, with the share of each venue and how concentrated the trading is. Takes a required `asset` (a bare code such as `XLM` or `USDC`, not `CODE:ISSUER`; the answer covers every issuer of that code), an optional `window` (`24h`, `7d` or `30d`; `24h` by default) and an optional `network` (`testnet` or `mainnet`). | No | Only when the host supplies Lens market data. `run.ts` does not, so the example does not advertise it |
 | `lens_get_spreads` | How tight the market of one asset is, per venue and pair, tightest first. The spread is the range of traded prices in the window, not the gap at the top of an order book. Takes a required `asset` (a bare code such as `XLM` or `USDC`, not `CODE:ISSUER`), an optional `window` (`5m`, `15m`, `1h` or `24h`; `5m` by default) and an optional `network`. | No | Only when the host supplies Lens market data. `run.ts` does not, so the example does not advertise it |
+| `lens_list_assets` | Lists the assets Lens tracks on one network, each with its issuer in full, the issuer's home domain and whether the `stellar.toml` there lists the asset (`verified`). Lens does not check who runs that domain; the exact rule is in [`docs/mcp-resources.md`](../../docs/mcp-resources.md). Takes an optional `network`, an optional `code` (every tracked issuer of that code) and an optional `verified` (`true` or `false`). | No | Only when the host supplies Lens asset data. `run.ts` does not, so the example does not advertise it |
+| `lens_get_asset` | The same details for one asset. Takes a required `code` (`CODE` or `CODE:ISSUER`), an optional `issuer` (the full address, or `native` for lumens) and an optional `network`. Asset codes are not unique, so name the issuer: a bare code gives the first tracked asset that has it. | No | Only when the host supplies Lens asset data. `run.ts` does not, so the example does not advertise it |
 
 So a client connected to `npm run mcp:server` as shipped sees exactly three
-tools: `bazaar_search`, `paid_call` and `payment_budget`. The seven `lens_*`
+tools: `bazaar_search`, `paid_call` and `payment_budget`. The nine `lens_*`
 tools appear in a host process that passes Lens's own data into
 `BazaarMcpServer` (see `src/mcp/server.ts`); the tool list, schemas and
 error codes are the same over stdio and HTTP.
@@ -329,7 +331,7 @@ codes declared in `src/mcp/codes.ts`:
 | `ERR_MISSING_TRUSTLINE` | Missing trustline for the required asset |
 | `ERR_EXPIRED_AUTHORISATION` | The transaction signature expired, or was not authorised, before submission |
 | `ERR_SERVICE_UNREACHABLE` | The Bazaar service or Lens's own data could not be reached; retrying may succeed |
-| `ERR_NO_RESULTS` | The search or price lookup returned no results |
+| `ERR_NO_RESULTS` | The search, price or asset lookup returned no results |
 | `ERR_BAD_REQUEST` | The request arguments were invalid, or the resource answered with a non-402 error status |
 | `ERR_INVALID_ASSET` | The asset named in a Lens price or quote call is not a valid asset |
 | `ERR_PAIR_NOT_WATCHED` | The pair named in a Lens price or quote call is not watched on that network |

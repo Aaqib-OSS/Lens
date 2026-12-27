@@ -759,6 +759,28 @@ describe('GET /assets/:code', () => {
     expect(body.verified).toBe(true)
   })
 
+  it('answers XLM with an issuer as that issued asset, and as lumens only without one', async () => {
+    mockLoadAccount.mockResolvedValue({ id: ANOTHER_ISSUER, home_domain: 'another.org' })
+    mockAssetsCall.mockResolvedValue({ records: [] })
+    mockSsrfSafeFetch.mockResolvedValue({ ok: false, status: 404, text: async () => '' })
+    const app = await buildApp()
+
+    for (const url of [`/assets/XLM?issuer=${ANOTHER_ISSUER}`, `/assets/XLM:${ANOTHER_ISSUER}`]) {
+      const res = await app.inject({ method: 'GET', url })
+      expect(res.statusCode, url).toBe(200)
+      expect(res.json(), url).toMatchObject({
+        code: 'XLM',
+        issuer: ANOTHER_ISSUER,
+        homeDomain: 'another.org',
+        verified: false,
+      })
+    }
+    for (const url of ['/assets/XLM?issuer=native', '/assets/XLM:native']) {
+      const res = await app.inject({ method: 'GET', url })
+      expect(res.json(), url).toMatchObject({ code: 'XLM', issuer: null, homeDomain: 'stellar.org', verified: true })
+    }
+  })
+
   it('returns 400 for more than one colon in the path value', async () => {
     const app = await buildApp()
     const res = await app.inject({

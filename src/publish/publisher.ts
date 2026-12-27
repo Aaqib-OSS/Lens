@@ -29,6 +29,7 @@
  * label.
  */
 
+import { randomUUID } from 'node:crypto'
 import { activeNetwork, config, getNetworkConfig, type NetworkName } from '../config'
 import { getAggregatedPrice } from '../aggregator/vwap'
 import { pgPool, prisma } from '../db'
@@ -91,6 +92,8 @@ export interface AggregateSource {
 
 /** An audit row, in the shape `OraclePublication` stores. */
 export interface PublicationRecord {
+  /** Set before the first insert, so a repeated insert is the same row. */
+  id: string
   network: NetworkName
   pairKey: string
   quotedAsset: string
@@ -236,6 +239,29 @@ export async function runPublicationCycle(
     }
 
     const quotedAsset = quotedLabel(orientation.quoted)
+    // What this attempt had computed by the time it failed (#756). Filled in
+    // as each value becomes known, so the `failed` audit row carries the
+    // number we meant to publish instead of a row of nulls; a field stays
+    // null only when the failure happened before it was computed.
+    const attempt: {
+      price: number | null
+      scaledPrice: string | null
+      trigger: string | null
+      venues: string | null
+      sourceCount: number | null
+      feedTimestamp: number | null
+      deviationPct: number | null
+      txHash: string | null
+    } = {
+      price: null,
+      scaledPrice: null,
+      trigger: null,
+      venues: null,
+      sourceCount: null,
+      feedTimestamp: null,
+      deviationPct: null,
+      txHash: null,
+    }
     try {
       const [aggregate, venueNames] = await Promise.all([
         deps.aggregate(pair.pairKey, network),
@@ -266,6 +292,9 @@ export async function runPublicationCycle(
         stale: aggregate.stale,
         lastTradeAgeSeconds: aggregate.lastTradeAgeSeconds,
       }
+      attempt.price = snapshot.price
+      attempt.venues = venues.length === 0 ? null : venues.join(',')
+      attempt.sourceCount = venues.length
 
       // Staleness and provenance are checked BEFORE the chain is read. A stale
       // aggregate needs no comparison to decide anything — it is simply not
@@ -293,7 +322,12 @@ export async function runPublicationCycle(
         continue
       }
 
+      attempt.trigger = decision.trigger
+      attempt.feedTimestamp = decision.feedTimestamp
+      attempt.deviationPct = decision.deviationPct
+
       const scaled = scalePrice(snapshot.price, params.decimals)
+      attempt.scaledPrice = scaled.toString()
       const receipt = await deps.feed.report({
         asset: orientation.quoted,
         price: scaled,
@@ -301,7 +335,18 @@ export async function runPublicationCycle(
         venues,
       })
 
-      await deps.record({
+      // The write has landed. From here nothing may reclassify it as failed:
+      // the pair counts as published and the tx hash is logged BEFORE the
+      // audit insert, so the hash is on record even if that insert throws.
+      attempt.txHash = receipt.txHash
+      report.published.push(pair.pairKey)
+      log.info(
+        { pair: pair.pairKey, network, trigger: decision.trigger, txHash: receipt.txHash, ledger: receipt.ledger },
+        decision.reason
+      )
+
+      const publishedRow: PublicationRecord = {
+        id: randomUUID(),
         network,
         pairKey: pair.pairKey,
         quotedAsset,
@@ -318,36 +363,78 @@ export async function runPublicationCycle(
         deviationPct: decision.deviationPct,
         reason: decision.reason,
         txHash: receipt.txHash,
-      })
-      report.published.push(pair.pairKey)
-      log.info({ pair: pair.pairKey, trigger: decision.trigger, tx: receipt.txHash }, decision.reason)
+      }
+      try {
+        await deps.record(publishedRow)
+      } catch (firstErr) {
+        // Retry the audit insert exactly once (#756): a transient DB blip
+        // should not lose the provenance row for a write that is already on
+        // chain. Both inserts carry the same row id, so if the first one
+        // actually committed and only its response was lost, the retry finds
+        // the row in place and adds no second one. No further retries and no
+        // queue: if the retry also fails, the loud log below (with the tx
+        // hash) is the reconciliation record, and the write still counts as
+        // published — never as failed, and no `failed` row is written for a
+        // transaction that landed.
+        log.error(
+          { pair: pair.pairKey, network, txHash: receipt.txHash, err: firstErr },
+          'SEP-40 write landed on chain but its audit insert failed; retrying the insert once'
+        )
+        try {
+          await deps.record(publishedRow)
+        } catch (retryErr) {
+          log.error(
+            { pair: pair.pairKey, network, txHash: receipt.txHash, row: publishedRow, err: retryErr },
+            'SEP-40 write landed on chain but its audit insert failed after one retry; the write IS published — do not republish, reconcile the audit row manually from this tx hash'
+          )
+        }
+      }
     } catch (err) {
+      // A feed we cannot read aborts the whole cycle (see the doc comment
+      // above); every other failure is this pair's alone and the loop moves
+      // on to the next pair.
       if (err instanceof FeedUnavailableError) throw err
       const message = (err as Error).message
       const guard = err instanceof FeedWriteError ? 'write_failed' : 'cycle_error'
+      // A write that was signed has a tx hash, whether it finalized
+      // unsuccessfully or its result is unknown; keep it on the log line and
+      // the audit row so the transaction can be looked up on chain.
+      if (err instanceof FeedWriteError && err.txHash) attempt.txHash = err.txHash
       report.failed.push(pair.pairKey)
       report.outcomes.push({ pairKey: pair.pairKey, quotedAsset, decision: blocked(guard, message) })
-      log.error({ pair: pair.pairKey, network, err }, 'publication attempt failed')
+      log.error(
+        { pair: pair.pairKey, network, txHash: attempt.txHash, err },
+        'publication attempt failed'
+      )
       // A failed write is exactly the audit trail an operator needs: the number
-      // we meant to publish, the venues behind it, and why it did not land.
+      // we meant to publish, the venues behind it, and what went wrong.
+      // Every field the attempt had computed by the time it failed goes on the
+      // row (#756); null means only "not computed yet", never "not recorded".
       await deps.record({
+        id: randomUUID(),
         network,
         pairKey: pair.pairKey,
         quotedAsset,
         baseAsset: baseKey,
         state: 'failed',
-        trigger: null,
-        price: null,
-        scaledPrice: null,
+        trigger: attempt.trigger,
+        price: attempt.price,
+        scaledPrice: attempt.scaledPrice,
         decimals: params.decimals,
-        feedTimestamp: null,
+        feedTimestamp: attempt.feedTimestamp,
         resolution: params.resolution,
-        venues: null,
-        sourceCount: null,
-        deviationPct: null,
+        venues: attempt.venues,
+        sourceCount: attempt.sourceCount,
+        deviationPct: attempt.deviationPct,
         reason: message,
+        txHash: attempt.txHash,
         errorMessage: message.slice(0, 2000),
-      }).catch(recErr => log.error({ err: recErr }, 'could not record a failed publication'))
+      }).catch(recErr =>
+        log.error(
+          { pair: pair.pairKey, network, txHash: attempt.txHash, err: recErr },
+          'could not record a failed publication'
+        )
+      )
     }
   }
 
@@ -477,9 +564,11 @@ export async function queryVenues(pairKey: string, network: NetworkName): Promis
   return result.rows.map((row: { source: string }) => row.source).sort()
 }
 
-async function recordPublication(row: PublicationRecord): Promise<void> {
+/** Store one audit row. A row that is already stored counts as recorded. */
+export async function recordPublication(row: PublicationRecord): Promise<void> {
   await prisma.oraclePublication.create({
     data: {
+      id: row.id,
       network: row.network,
       pairKey: row.pairKey,
       quotedAsset: row.quotedAsset,
@@ -498,6 +587,10 @@ async function recordPublication(row: PublicationRecord): Promise<void> {
       txHash: row.txHash ?? null,
       errorMessage: row.errorMessage ?? null,
     },
+  }).catch(err => {
+    // `id` is the table's only unique column, so P2002 means that an earlier
+    // insert of this same row did reach the table.
+    if ((err as { code?: string })?.code !== 'P2002') throw err
   })
 }
 
