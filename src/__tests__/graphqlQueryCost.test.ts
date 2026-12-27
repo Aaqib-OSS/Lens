@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Fastify, { type FastifyInstance } from 'fastify'
-import { buildSchema } from 'graphql'
+import { buildSchema, parse } from 'graphql'
 
 // The real GraphQL registration and request lifecycle. Everything a resolver
 // reads from is a mock, so a test can tell whether anything was read.
@@ -138,6 +138,22 @@ describe('GraphQL query cost limit', () => {
       volumes(asset: "XLM") { status }
       spreads(asset: "XLM") { window }
     }`), 110)
+  })
+
+  it('answers a query that is not GraphQL text with 400 and reads nothing', async () => {
+    const syntaxTree = JSON.stringify(parse(`{ ${prices(1)} }`))
+    for (const query of [syntaxTree, '{}', 'null']) {
+      const response = await post(app, query)
+      expect(response.statusCode, query).toBe(400)
+      expect(response.body, query).toEqual({
+        data: null,
+        errors: [{ message: 'The query must be GraphQL text.', extensions: { code: 'INVALID_INPUT' } }],
+      })
+    }
+    // A query that arrives as an object, as it can over WebSocket, gets the same answer.
+    await expect(app.graphql(JSON.parse(syntaxTree))).rejects.toThrow('The query must be GraphQL text.')
+
+    for (const reader of READERS) expect(reader).not.toHaveBeenCalled()
   })
 
   it('uses the default, takes GRAPHQL_MAX_QUERY_COST and does not start with a bad value', async () => {

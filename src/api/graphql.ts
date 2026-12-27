@@ -1811,6 +1811,15 @@ export async function registerGraphQL(app: FastifyInstance, uiOptions: GraphQLUi
     },
   })
 
+  // Lens takes a query as GraphQL text; Mercurius would also take a syntax tree
+  // in JSON. Only the parser sets a `loc` with a method, which JSON cannot hold.
+  // Not `instanceof Location`: Mercurius can load graphql's other build.
+  app.graphql.addHook('preValidation', async (_schema, document) => {
+    if (typeof document?.loc?.toJSON !== 'function') {
+      throw new ErrorWithProps('The query must be GraphQL text.', { code: 'INVALID_INPUT' }, 400)
+    }
+  })
+
   // Enforce per-route scopes for GraphQL queries (#618)
   app.graphql.addHook('preExecution', async (_schema, document, context, variables) => {
     const apiKey = (context as any)?.apiKey ?? (context?.reply?.request as any)?.apiKey ?? (context as any)?.request?.apiKey

@@ -186,7 +186,7 @@ const assetMetadataOutputSchema = {
  */
 const VERIFIED_NOTICE =
   'verified means only that the stellar.toml at the home domain set on the issuer\'s account has a ' +
-  '[[CURRENCIES]] entry with the asset\'s code (letter case ignored) that names this issuer or no issuer: ' +
+  '[[CURRENCIES]] entry with the asset\'s code (letter case ignored) that names this issuer: ' +
   'the issuer chooses that domain and Lens does not check who runs it, so verified does not say that an ' +
   'asset is genuine, safe or worth anything. Lumens have no issuer and are always verified. '
 

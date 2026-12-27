@@ -442,14 +442,14 @@ describe('lens asset MCP tools — what an answer says', () => {
     for (const name of ['lens_list_assets', 'lens_get_asset']) {
       const description = tools.find((tool) => tool.name === name)!.description
       expect(description).toContain("means only that the stellar.toml at the home domain set on the issuer's account")
-      expect(description).toContain("the asset's code (letter case ignored) that names this issuer or no issuer")
+      expect(description).toContain("the asset's code (letter case ignored) that names this issuer:")
       expect(description).toContain('Lens does not check who runs it')
     }
   })
 
   it.each([
     ['this issuer', true, `issuer = "${VERIFIED_ISSUER}"`],
-    ['no issuer', true, ''],
+    ['a contract and no issuer', false, `contract = "${VALID_CONTRACT}"`],
     ['another issuer', false, `issuer = "${SECOND_ISSUER}"`],
   ])('a stellar.toml entry for the code that names %s gives verified %s', async (_named, verified, issuerLine) => {
     mockLoadAccount.mockResolvedValue({ id: VERIFIED_ISSUER, home_domain: 'issuer.example' })
@@ -464,6 +464,7 @@ describe('lens asset MCP tools — what an answer says', () => {
 
     expect(mockSsrfSafeFetch.mock.calls[0][0]).toBe('https://issuer.example/.well-known/stellar.toml')
     expect(asset.verified).toBe(verified)
+    expect(asset.contractId).toBeNull()
     expect(asset.verification.checkComplete).toBe(true)
   })
 

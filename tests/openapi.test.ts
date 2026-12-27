@@ -402,8 +402,10 @@ describe('Documented GET examples', () => {
   beforeAll(async () => {
     // Without API keys and without a payment address, every GET example reaches
     // its own route instead of stopping at 401 or 402. Lens reads these settings
-    // while the app is built, so they are put back right after.
+    // while the app is built, so they are put back right after. The scope switch
+    // goes with the API keys: Lens does not start with it on and the keys off.
     vi.stubEnv('REQUIRE_API_KEY', 'false')
+    vi.stubEnv('LEGACY_READ_PRICES_SCOPE', undefined)
     vi.stubEnv('ORACLE_PAYMENT_ADDRESS', undefined)
     vi.stubEnv('ORACLE_PAYMENT_ADDRESS_TESTNET', undefined)
     vi.stubEnv('ORACLE_PAYMENT_ADDRESS_MAINNET', undefined)

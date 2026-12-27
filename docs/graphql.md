@@ -36,6 +36,9 @@ Lens exposes a high-performance GraphQL API alongside its REST interface, powere
 | **GraphiQL Browser IDE** | HTTP GET | `http://localhost:3002/graphiql` | Interactive in-browser GraphQL explorer with auto-completion. |
 | **GraphQL Subscription Endpoint** | WebSocket (`ws://` / `wss://`) | `ws://localhost:3002/graphql` | Real-time streaming price updates over WebSocket using `graphql-transport-ws`. |
 
+The `query` of a request is GraphQL text. A syntax tree in its place is answered
+with HTTP 400 and `The query must be GraphQL text.`
+
 > [!IMPORTANT]
 > **WebSocket Subprotocol Requirement**: The subscription server requires the modern **@graphql-transport-ws** subprotocol (the standard implemented by [`graphql-ws`](https://github.com/enisdenjo/graphql-ws)). Legacy Apollo `subscriptions-transport-ws` is **not** supported and will be rejected during connection initialization.
 
