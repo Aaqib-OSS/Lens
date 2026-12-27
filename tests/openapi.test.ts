@@ -40,7 +40,9 @@ vi.mock('../src/db', () => ({
     venueDispersion: { findMany: vi.fn().mockResolvedValue([]) },
     $queryRaw: vi.fn().mockResolvedValue([]),
   },
-  databaseErrorReply: vi.fn().mockReturnValue({ status: 503, body: { error: 'Database unavailable' } }),
+  // The real function answers null for every error but a full pool or a query
+  // timeout, and such an error keeps its own status.
+  databaseErrorReply: vi.fn().mockReturnValue(null),
 }))
 
 // Keep replayed GET examples (e.g. /book, /assets, /price) from dialing Horizon or RPC.
@@ -92,8 +94,15 @@ interface RegisteredRoute {
   config: Record<string, unknown>
 }
 
+interface SpecParameter {
+  $ref?: string
+  name: string
+  in: string
+}
+
 interface Spec {
   paths: Record<string, Record<string, unknown>>
+  components: { parameters: Record<string, SpecParameter> }
 }
 
 let app: FastifyInstance
@@ -296,6 +305,29 @@ describe('Question-led route index', () => {
     }
   })
 
+  it('keeps every example to the path and the query parameters of its own operation', () => {
+    // An answer does not show these mistakes: a wrong path can belong to another
+    // route, and Lens ignores a query parameter that it does not know.
+    for (const { method, openApiPath, example } of extractQuestionIndex()) {
+      const [verb, target] = example.split(' ')
+      const { pathname, searchParams } = new URL(target, 'http://localhost')
+      const ownPath = toBarePath(openApiPath).replace(/\{\w+\}/g, '[^/]+')
+      expect(verb, example).toBe(method)
+      expect(pathname, example).toMatch(new RegExp(`^${ownPath}$`))
+
+      const operation = spec.paths[openApiPath][method.toLowerCase()] as { parameters?: SpecParameter[] }
+      const documented = (operation.parameters ?? [])
+        .map(p => (p.$ref ? spec.components.parameters[p.$ref.split('/').pop()!] : p))
+        .filter(p => p.in === 'query')
+        .map(p => p.name)
+      // Every route reads `network` (src/middleware/network.ts).
+      const unknown = [...searchParams.keys()].filter(
+        name => name !== 'network' && !documented.includes(name),
+      )
+      expect(unknown, `Undocumented query parameters in "${example}"`).toEqual([])
+    }
+  })
+
   it('covers every registered Fastify route under a plain-English question', () => {
     const nonInternalRegistered = registered.filter(r => !isInternalRoute(r.path))
     const missing: string[] = []
@@ -368,21 +400,18 @@ describe('Documented GET examples', () => {
   let exampleApp: FastifyInstance
 
   beforeAll(async () => {
-    // Disable API-key auth and x402 gating on this local test instance only so
-    // every GET example reaches route-level parameter validation instead of
-    // short-circuiting at 401/402.
-    const prevRequireApiKey = process.env.REQUIRE_API_KEY
-    const prevX402Enabled = process.env.X402_ENABLED
-    process.env.REQUIRE_API_KEY = 'false'
-    process.env.X402_ENABLED = 'false'
+    // Without API keys and without a payment address, every GET example reaches
+    // its own route instead of stopping at 401 or 402. Lens reads these settings
+    // while the app is built, so they are put back right after.
+    vi.stubEnv('REQUIRE_API_KEY', 'false')
+    vi.stubEnv('ORACLE_PAYMENT_ADDRESS', undefined)
+    vi.stubEnv('ORACLE_PAYMENT_ADDRESS_TESTNET', undefined)
+    vi.stubEnv('ORACLE_PAYMENT_ADDRESS_MAINNET', undefined)
     try {
       exampleApp = await buildApp()
       await exampleApp.ready()
     } finally {
-      if (prevRequireApiKey === undefined) delete process.env.REQUIRE_API_KEY
-      else process.env.REQUIRE_API_KEY = prevRequireApiKey
-      if (prevX402Enabled === undefined) delete process.env.X402_ENABLED
-      else process.env.X402_ENABLED = prevX402Enabled
+      vi.unstubAllEnvs()
     }
   })
 
@@ -390,39 +419,43 @@ describe('Documented GET examples', () => {
     await exampleApp?.close()
   })
 
-  it('executes every documented GET x-example without returning HTTP 400', async () => {
+  /** The answer, when Lens refuses the request for the way it is written. */
+  async function refusal(url: string): Promise<string | undefined> {
+    const res = await exampleApp.inject({ method: 'GET', url })
+    const answer = `${res.statusCode} ${res.body}`
+    // A GraphQL query with mistakes gets no data, often with status 200. An error
+    // of a resolver, such as a pair that is not watched, leaves `data` an object.
+    if (url.startsWith('/graphql')) return res.json().data ? undefined : answer
+    // STALE_DATA is about the stored prices of a watched pair, not the request.
+    return res.statusCode === 400 && res.json().code !== 'STALE_DATA' ? answer : undefined
+  }
+
+  it('executes every documented GET x-example without refusing the request', async () => {
     // Extract dynamically from openapi.yaml so future GET examples are covered
     // automatically. POST and DELETE x-example entries omit request bodies
     // (e.g. "POST /pairs"), so they cannot be replayed standalone and are excluded.
-    // GET /premium/XLM/USDC?network=testnet is skipped because src/routes/premium.ts
-    // intentionally returns HTTP 400 STALE_DATA when the mocked/empty DB has no
-    // on-chain or CEX price rows; changing that status would change route behavior.
-    const SKIPPED_GET_EXAMPLES = new Set([
-      'GET /premium/XLM/USDC?network=testnet',
-    ])
     const getExamples = extractQuestionIndex().filter(e => e.method === 'GET')
     expect(getExamples.length).toBeGreaterThan(20)
 
-    const badRequests: string[] = []
+    const refused: string[] = []
     for (const entry of getExamples) {
-      if (SKIPPED_GET_EXAMPLES.has(entry.example)) continue
-      const spaceIdx = entry.example.indexOf(' ')
-      const url = spaceIdx === -1 ? entry.example : entry.example.slice(spaceIdx + 1).trim()
-      const res = await exampleApp.inject({ method: 'GET', url })
-
-      // Only HTTP 400 fails this test: a 400 means the documented URL or query
-      // string itself is malformed and rejected by the route's own validation.
-      // Other statuses (401, 402, 404, 5xx) are allowed because this test runs
-      // against a mocked/empty database without live upstreams or credentials.
-      if (res.statusCode === 400) {
-        badRequests.push(`${entry.example} -> 400 ${res.body}`)
-      }
+      // Only a refusal fails this test: the documented URL or query string itself
+      // is malformed and rejected by the route's own validation. Other statuses
+      // (401, 404, 5xx) are allowed because this test runs against a mocked/empty
+      // database without live upstreams or credentials.
+      const answer = await refusal(entry.example.slice(entry.example.indexOf(' ') + 1))
+      if (answer) refused.push(`${entry.example} -> ${answer}`)
     }
 
-    expect(
-      badRequests,
-      `Documented GET examples returned HTTP 400:\n${badRequests.join('\n')}`,
-    ).toEqual([])
+    expect(refused, `Documented GET examples that Lens refuses:\n${refused.join('\n')}`).toEqual([])
+  })
+
+  it('counts a wrong parameter and a query with wrong fields as refused', async () => {
+    // This route stands behind the API key and the payment, so its 400 also shows
+    // that the examples get past both.
+    expect(await refusal('/price/XLM/USDC/route?amount=none&network=testnet')).toMatch(/^400 /)
+
+    const query = encodeURIComponent('{getPrice(assetA:"XLM",assetB:"USDC"){cost amount}}')
+    expect(await refusal(`/graphql?query=${query}`)).toContain('"data":null')
   })
 })
-
