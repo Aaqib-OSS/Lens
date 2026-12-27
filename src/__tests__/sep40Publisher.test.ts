@@ -52,10 +52,12 @@ const { configMock } = vi.hoisted(() => {
   }
 })
 
+const createRow = vi.hoisted(() => vi.fn().mockResolvedValue({}))
+
 vi.mock('../config', () => ({ ...configMock, getEnvironment: () => ({}), getEnvironmentValue: () => undefined }))
 vi.mock('../db', () => ({
   pgPool: { query: vi.fn().mockResolvedValue({ rows: [] }) },
-  prisma: { oraclePublication: { create: vi.fn().mockResolvedValue({}) } },
+  prisma: { oraclePublication: { create: createRow } },
   upsertPricePoints: vi.fn().mockImplementation((points: any[]) => ({
     inserted: points,
     duplicate: [],
@@ -65,7 +67,12 @@ vi.mock('../db', () => ({
 vi.mock('../aggregator/vwap', () => ({ getAggregatedPrice: vi.fn() }))
 vi.mock('../ingest/venues/runner', () => ({ sleep: async () => {} }))
 
-import { runPublicationCycle, type PublicationDeps, type AggregateSource } from '../publish/publisher'
+import {
+  recordPublication,
+  runPublicationCycle,
+  type PublicationDeps,
+  type AggregateSource,
+} from '../publish/publisher'
 import { FeedUnavailableError, FeedWriteError, type Sep40Feed } from '../publish/onchain'
 import type { Sep40Asset } from '../publish/sep40'
 
@@ -371,6 +378,9 @@ describe('runPublicationCycle', () => {
     expect(seen.records.map(r => r.state)).toEqual(['published', 'published'])
     expect(seen.records[1].txHash).toBe('txhash-1')
     expect(seen.records[1].price).toBe(20)
+    // The same row both times, under an id it had before the first attempt.
+    expect(seen.records[0].id).toMatch(/^[0-9a-f-]{36}$/)
+    expect(seen.records[1].id).toBe(seen.records[0].id)
   })
 
   it('still reports a landed write as published when the audit insert fails twice (#756)', async () => {
@@ -385,6 +395,26 @@ describe('runPublicationCycle', () => {
     // Exactly one retry, and no `failed` row for a transaction that landed.
     expect(seen.records).toHaveLength(2)
     expect(seen.records.every(r => r.state === 'published' && r.txHash === 'txhash-1')).toBe(true)
+  })
+
+  it('stores a landed write once when the first insert is stored but its answer is lost', async () => {
+    // Answers as the table does: `id` is unique, and one is made up for a row without it.
+    const table = new Map<string, any>()
+    createRow.mockImplementation(async ({ data }: any) => {
+      const id = data.id ?? `row-${table.size}`
+      if (table.has(id)) throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
+      table.set(id, data)
+      if (table.size === 1) throw new Error('db connection reset')
+    })
+    const { feed } = fakeFeed()
+    const { deps } = fakeDeps(feed, {}, undefined, recordPublication)
+    const cycle = await runPublicationCycle('testnet', deps, NOW_MS)
+    expect(createRow).toHaveBeenCalledTimes(2)
+    expect([...table.values()]).toEqual([
+      expect.objectContaining({ state: 'published', price: 20, txHash: 'txhash-1' }),
+    ])
+    expect(cycle.published).toEqual([configMock.pair.pairKey])
+    expect(cycle.failed).toEqual([])
   })
 
   it('keeps publishing other pairs after one pair’s write fails (#756)', async () => {
@@ -433,5 +463,18 @@ describe('runPublicationCycle', () => {
     expect(calls.report).toHaveLength(1)
     expect(cycle.published).toEqual([configMock.pair.pairKey])
     expect(seen.records).toHaveLength(1)
+  })
+})
+
+describe('recordPublication', () => {
+  it('counts a row that is already stored as recorded, and passes every other error on', async () => {
+    const { feed } = fakeFeed()
+    const { deps, seen } = fakeDeps(feed)
+    await runPublicationCycle('testnet', deps, NOW_MS)
+    const [row] = seen.records
+    createRow.mockRejectedValueOnce(Object.assign(new Error('Unique constraint failed'), { code: 'P2002' }))
+    await expect(recordPublication(row)).resolves.toBeUndefined()
+    createRow.mockRejectedValueOnce(Object.assign(new Error('Too many connections'), { code: 'P2037' }))
+    await expect(recordPublication(row)).rejects.toThrow('Too many connections')
   })
 })

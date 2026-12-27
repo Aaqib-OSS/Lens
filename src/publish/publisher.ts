@@ -29,6 +29,7 @@
  * label.
  */
 
+import { randomUUID } from 'node:crypto'
 import { activeNetwork, config, getNetworkConfig, type NetworkName } from '../config'
 import { getAggregatedPrice } from '../aggregator/vwap'
 import { pgPool, prisma } from '../db'
@@ -91,6 +92,8 @@ export interface AggregateSource {
 
 /** An audit row, in the shape `OraclePublication` stores. */
 export interface PublicationRecord {
+  /** Set before the first insert, so a repeated insert is the same row. */
+  id: string
   network: NetworkName
   pairKey: string
   quotedAsset: string
@@ -343,6 +346,7 @@ export async function runPublicationCycle(
       )
 
       const publishedRow: PublicationRecord = {
+        id: randomUUID(),
         network,
         pairKey: pair.pairKey,
         quotedAsset,
@@ -365,14 +369,13 @@ export async function runPublicationCycle(
       } catch (firstErr) {
         // Retry the audit insert exactly once (#756): a transient DB blip
         // should not lose the provenance row for a write that is already on
-        // chain. There is no unique constraint on tx_hash, so if the first
-        // insert actually committed and only its response was lost, the retry
-        // can duplicate the row — a duplicate carrying the same tx hash is
-        // identifiable and dedupable, a missing row is not recoverable. No
-        // further retries and no queue: if the retry also fails, the loud log
-        // below (with the tx hash) is the reconciliation record, and the
-        // write still counts as published — never as failed, and no `failed`
-        // row is written for a transaction that landed.
+        // chain. Both inserts carry the same row id, so if the first one
+        // actually committed and only its response was lost, the retry finds
+        // the row in place and adds no second one. No further retries and no
+        // queue: if the retry also fails, the loud log below (with the tx
+        // hash) is the reconciliation record, and the write still counts as
+        // published — never as failed, and no `failed` row is written for a
+        // transaction that landed.
         log.error(
           { pair: pair.pairKey, network, txHash: receipt.txHash, err: firstErr },
           'SEP-40 write landed on chain but its audit insert failed; retrying the insert once'
@@ -393,8 +396,9 @@ export async function runPublicationCycle(
       if (err instanceof FeedUnavailableError) throw err
       const message = (err as Error).message
       const guard = err instanceof FeedWriteError ? 'write_failed' : 'cycle_error'
-      // A write that finalized unsuccessfully still has a tx hash; keep it on
-      // the log line and the audit row so the failure can be traced on chain.
+      // A write that was signed has a tx hash, whether it finalized
+      // unsuccessfully or its result is unknown; keep it on the log line and
+      // the audit row so the transaction can be looked up on chain.
       if (err instanceof FeedWriteError && err.txHash) attempt.txHash = err.txHash
       report.failed.push(pair.pairKey)
       report.outcomes.push({ pairKey: pair.pairKey, quotedAsset, decision: blocked(guard, message) })
@@ -403,10 +407,11 @@ export async function runPublicationCycle(
         'publication attempt failed'
       )
       // A failed write is exactly the audit trail an operator needs: the number
-      // we meant to publish, the venues behind it, and why it did not land.
+      // we meant to publish, the venues behind it, and what went wrong.
       // Every field the attempt had computed by the time it failed goes on the
       // row (#756); null means only "not computed yet", never "not recorded".
       await deps.record({
+        id: randomUUID(),
         network,
         pairKey: pair.pairKey,
         quotedAsset,
@@ -559,9 +564,11 @@ export async function queryVenues(pairKey: string, network: NetworkName): Promis
   return result.rows.map((row: { source: string }) => row.source).sort()
 }
 
-async function recordPublication(row: PublicationRecord): Promise<void> {
+/** Store one audit row. A row that is already stored counts as recorded. */
+export async function recordPublication(row: PublicationRecord): Promise<void> {
   await prisma.oraclePublication.create({
     data: {
+      id: row.id,
       network: row.network,
       pairKey: row.pairKey,
       quotedAsset: row.quotedAsset,
@@ -580,6 +587,10 @@ async function recordPublication(row: PublicationRecord): Promise<void> {
       txHash: row.txHash ?? null,
       errorMessage: row.errorMessage ?? null,
     },
+  }).catch(err => {
+    // `id` is the table's only unique column, so P2002 means that an earlier
+    // insert of this same row did reach the table.
+    if ((err as { code?: string })?.code !== 'P2002') throw err
   })
 }
 

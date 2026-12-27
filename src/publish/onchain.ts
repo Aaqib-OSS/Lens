@@ -88,13 +88,13 @@ export class FeedUnavailableError extends Error {
   }
 }
 
-/** The write was submitted and did not succeed. */
+/** The write did not succeed, or nothing confirmed that it did. */
 export class FeedWriteError extends Error {
   /**
-   * Hash of the submitted transaction when one is known — a write that
-   * finalized unsuccessfully still landed in a ledger and must stay traceable
-   * from the log line and the `failed` audit row (#756). Null when the
-   * failure happened before a hash existed (simulation, signing, RPC).
+   * Hash of the transaction, known once it is signed and kept so the write can
+   * be looked up from the log line and the `failed` audit row (#756). It names
+   * the transaction; on its own it does not say that the transaction landed.
+   * Null when the failure came before the signature (simulation, signing).
    */
   readonly txHash: string | null
 
@@ -263,8 +263,9 @@ export class ContractSep40Feed implements Sep40Feed {
   async report(input: ReportInput): Promise<ReportReceipt> {
     const client = await this.client()
     const assetId = input.asset.kind === 'stellar' ? input.asset.contractId : input.asset.symbol
+    let tx: AssembledTransaction<unknown> | undefined
     try {
-      const tx = await client.report({
+      tx = await client.report({
         asset: assetToSpecArg(input.asset),
         price: input.price,
         timestamp: input.timestamp,
@@ -301,14 +302,18 @@ export class ContractSep40Feed implements Sep40Feed {
       return receipt
     } catch (err) {
       if (err instanceof FeedWriteError) throw err
-      // No hash is reachable here: simulation/signing/submission failed inside
-      // `signAndSend`, so log that explicitly rather than omitting the field.
+      // `signAndSend` signs, sends and then asks for the result, and any of
+      // these can throw. Once the transaction is signed its hash is known and
+      // kept: the write may or may not have landed, and the hash is how to
+      // look it up. Before that there is none, and the log says so with null.
+      const txHash = tx?.signed?.hash().toString('hex') ?? null
       log.error(
-        { contract: this.contractId, network: this.network, asset: assetId, txHash: null, err },
-        'SEP-40 report failed before a tx hash was known'
+        { contract: this.contractId, network: this.network, asset: assetId, txHash, err },
+        'SEP-40 report ended without a confirmed result'
       )
       throw new FeedWriteError(
-        `report to ${this.contractId} on ${this.network} failed for ${assetId} at ${input.timestamp}: ${(err as Error).message}`
+        `report to ${this.contractId} on ${this.network} failed for ${assetId} at ${input.timestamp}: ${(err as Error).message}`,
+        txHash
       )
     }
   }
