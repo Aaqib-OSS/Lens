@@ -310,6 +310,8 @@ const SHARED = defineSettings({
   API_KEY_LAST_USED_THROTTLE_SECONDS: 'wholeNumberWithFallback',
   KEY_ROTATION_OVERLAP_HOURS: 'wholeNumberWithFallback',
   API_KEY_DEFAULT_LIFETIME_DAYS: 'checkedByReader',
+  AUDIT_AUTH_FAIL_MAX_PER_IP_PER_MIN: 'numberWithFallback',
+  AUDIT_AUTH_FAIL_MAX_PER_MIN: 'numberWithFallback',
   RATE_LIMIT_IP_MAX: 'wholeNumber',
   GLOBAL_RATE_LIMIT_MAX: 'checkedByReader',
   CORS_ALLOWED_ORIGINS: 'text',
@@ -354,6 +356,7 @@ const SHARED = defineSettings({
   AUDIT_PRUNE_BATCH_SIZE: 'numberWithFallback',
   AUDIT_PRUNE_MAX_BATCHES: 'numberWithFallback',
   AUDIT_PRUNE_BATCH_PAUSE_MS: 'numberWithFallback',
+  AUDIT_LOG_RETENTION_DAYS: 'numberWithFallback',
 
   // MCP server
   MCP_MAX_RESULT_BYTES: 'wholeNumberWithFallback',

@@ -10,7 +10,7 @@ At startup, `verifyDatabaseSchema()` and `assertSchemaValid()` in `src/db/schema
 
 ## Table Inventory
 
-All 19 tables mapped in `prisma/schema.prisma` (`@@map`) are listed below, grouped by role. Every table except `webhook_delivery_failures`, `api_keys`, and `admin_credentials` carries a `network` column (`testnet` or `mainnet`) so queries, caches, and retention jobs isolate networks cleanly.
+All 20 tables mapped in `prisma/schema.prisma` (`@@map`) are listed below, grouped by role. Every table except `webhook_delivery_failures`, `api_keys`, `admin_credentials`, and `audit_logs` carries a `network` column (`testnet` or `mainnet`) so queries, caches, and retention jobs isolate networks cleanly.
 
 ### Core Time-Series & Ingestion
 
@@ -74,6 +74,7 @@ series so the refresher never waits on the prune.
 | `pair_configs` | Runtime-registered watched asset pair persisted across restarts | `src/pairsRegistry.ts` | `src/pairsRegistry.ts`, `src/services/assetMetadata.ts` | PK `(network, pair_key)` | Yes | Bounded config table; manual removal only |
 | `api_keys` | Hashed API key credential, tier, scopes, rate-limit override, and rotation/revocation state | `src/api/admin.ts`, `src/api/auth.ts` | `src/api/auth.ts`, `src/api/admin.ts`, `src/metrics.ts`, `src/x402/metering.ts` | PK `id` (`uuid`); Unique `key_hash` | No | Bounded credential table; revocations updated in place |
 | `admin_credentials` | Named operator credential (unique name, SHA-256 hash, revocation state) for individual admin attribution and revocation | `src/api/admin.ts` | `src/api/auth.ts`, `src/api/admin.ts` | PK `id` (`uuid`); Unique `name`; Unique `hash` | No | Bounded credential table; revocations updated in place |
+| `audit_logs` | Append-only audit record of API key lifecycle, admin credential lifecycle, and throttled failed admin authentication attempts (never stores secrets) | `src/api/audit.ts` (via `src/api/admin.ts`, `src/api/auth.ts`) | `src/api/audit.ts` (`GET /admin/audit`) | PK `id` (`uuid`); Index `(timestamp DESC)` | No | `src/jobs/adminAuditRetention.ts` prunes rows >90 days (`AUDIT_LOG_RETENTION_DAYS`, hourly BullMQ/fallback); failed-auth writes are throttled per IP and globally |
 | `bazaar_resources` | x402 Bazaar-registered HTTP or MCP paid resource with pricing, schema, and health metadata | `src/bazaar/catalog.ts` | `src/bazaar/catalog.ts`, `src/routes/discovery.ts` | PK `id` (`uuid`); Unique `(network, url, http_method)` (`bazaar_http_identity`), Unique `(network, url, mcp_tool_name)` (`bazaar_mcp_identity`); Indexes `(network, type, pay_to, created_at DESC)`, GIN `(extension_keys)` | Yes | Bounded resource catalog; updated/deactivated in place |
 | `settlement_attempts` | Idempotent x402 payment facilitator settlement status record keyed by transaction hash | `src/routes/facilitator.ts` | `src/routes/facilitator.ts` | PK `id` (`uuid`); Unique `(network, tx_hash)` (`settlement_attempt_identity`) | Yes | None |
 
@@ -91,6 +92,6 @@ series so the refresher never waits on the prune.
 
 ## Growth & Storage Profile
 
-- **High-frequency append tables with active retention**: `price_points` (daily/period partitioning + 30-day rollup into 1h `price_aggregates` and batched prune), `price_snapshots` (30-day batched prune), `lending_rates` (30-day batched prune), and `oracle_comparisons` (30-day batched prune).
+- **High-frequency append tables with active retention**: `price_points` (daily/period partitioning + 30-day rollup into 1h `price_aggregates` and batched prune), `price_snapshots` (30-day batched prune), `lending_rates` (30-day batched prune), `oracle_comparisons` (30-day batched prune), and `audit_logs` (90-day batched prune + per-IP/global failed-auth write throttle).
 - **High-frequency append / telemetry tables without automated retention yet**: `pool_snapshots`, `price_aggregates`, `venue_dispersions`, `quarantined_price_points`, `webhook_delivery_failures`, `ingestion_gaps`, `settlement_attempts`, and `oracle_publications`. Among these, `pool_snapshots` and `venue_dispersions` grow continuously on ingester/reconciliation cadence, while failure/quarantine/publication tables grow proportionally to incident or publication frequency.
 - **Bounded / low-cardinality tables**: `indexer_state`, `pair_configs`, `api_keys`, `admin_credentials`, `bazaar_resources`, and `webhooks`.

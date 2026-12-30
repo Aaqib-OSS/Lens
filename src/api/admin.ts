@@ -10,6 +10,7 @@ import {
   sendAdminAuthFailure,
   ADMIN_CREDENTIAL_PREFIX,
 } from './auth'
+import { logAuditEvent, getAuditLogs } from './audit'
 import { defaultKeyExpiry } from './keyLifetime'
 import { copyUsageHistory } from '../x402/metering'
 
@@ -144,6 +145,7 @@ function parsePageValue(value: string | undefined, fallback: number, maximum: nu
  * - `POST /admin/credentials` — create a named admin credential (plaintext returned ONCE).
  * - `GET /admin/credentials` — list admin credentials (never their secrets).
  * - `DELETE /admin/credentials/:id` — revoke an admin credential.
+ * - `GET /admin/audit` — recent audit log entries.
  *
  * Every route is an admin route (`config.admin`), guarded structurally by the
  * admin hook and re-checked here with `authenticateAdmin`, which accepts the
@@ -197,6 +199,19 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           ...(dailyQuotaCents !== undefined ? { dailyQuotaCents } : {}),
           ...(overagePolicy !== undefined ? { overagePolicy } : {}),
           ...(scopes !== undefined ? { scopes } : {}),
+        },
+      })
+
+      await logAuditEvent('key_created', {
+        targetKeyId: record.id,
+        adminId: admin.id,
+        adminName: admin.name,
+        req,
+        details: {
+          label: record.label,
+          ratePerMin: record.ratePerMin,
+          ratePerDay: record.ratePerDay,
+          expiresAt: record.expiresAt,
         },
       })
 
@@ -305,6 +320,14 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       // instance (Issue #495). Other instances pick it up within the cache TTL.
       invalidateApiKey(existing.hash)
 
+      await logAuditEvent('key_revoked', {
+        targetKeyId: id,
+        adminId: admin.id,
+        adminName: admin.name,
+        req,
+        details: { label: existing.label },
+      })
+
       return reply.status(200).send({ id, revoked: true })
     },
   )
@@ -376,6 +399,14 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       // Carry across usage history from old key to replacement key
       await copyUsageHistory(oldKey.id, newKey.id)
 
+      await logAuditEvent('key_rotated', {
+        targetKeyId: oldKey.id,
+        adminId: admin.id,
+        adminName: admin.name,
+        req,
+        details: { label: oldKey.label, replacementKeyId: newKey.id, overlapEndsAt: overlapEndsAt.toISOString() },
+      })
+
       return reply.status(201).send({
         id: newKey.id,
         key: plaintext,
@@ -400,6 +431,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     async (req: FastifyRequest<{ Body: CreateAdminCredentialBody }>, reply: FastifyReply) => {
       const auth = await authenticateAdmin(req)
       if (!auth.ok) return sendAdminAuthFailure(reply, auth.reason)
+      const admin = auth.admin
 
       const name = req.body?.name
       if (typeof name !== 'string' || name.trim().length === 0) {
@@ -419,6 +451,14 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         }
         throw err
       }
+
+      await logAuditEvent('admin_credential_created', {
+        targetKeyId: record.id,
+        adminId: admin.id,
+        adminName: admin.name,
+        req,
+        details: { name: record.name },
+      })
 
       return reply.status(201).send({
         id: record.id,
@@ -449,6 +489,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
       const auth = await authenticateAdmin(req)
       if (!auth.ok) return sendAdminAuthFailure(reply, auth.reason)
+      const admin = auth.admin
 
       const { id } = req.params
       const existing = await prisma.adminCredential.findUnique({ where: { id } })
@@ -460,7 +501,32 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       }
 
       await prisma.adminCredential.update({ where: { id }, data: { revokedAt: new Date() } })
+
+      await logAuditEvent('admin_credential_revoked', {
+        targetKeyId: id,
+        adminId: admin.id,
+        adminName: admin.name,
+        req,
+        ...(existing.name ? { details: { name: existing.name } } : {}),
+      })
+
       return reply.status(200).send({ id, revoked: true })
+    },
+  )
+
+  app.get<{ Querystring: { limit?: string } }>(
+    '/admin/audit',
+    { config: { admin: true, auth: 'admin' } },
+    async (req: FastifyRequest<{ Querystring: { limit?: string } }>, reply: FastifyReply) => {
+      const auth = await authenticateAdmin(req)
+      if (!auth.ok) return sendAdminAuthFailure(reply, auth.reason)
+
+      const requested = Number(req.query.limit ?? 100)
+      if (!Number.isInteger(requested) || requested < 1) {
+        return reply.status(400).send(apiError('invalid_parameter', 'limit must be a positive integer'))
+      }
+      const logs = await getAuditLogs(Math.min(requested, 1000))
+      return reply.send({ logs })
     },
   )
 }

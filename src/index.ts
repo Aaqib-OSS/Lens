@@ -29,6 +29,7 @@ import { createVenueReconciliationQueue, startVenueReconciliationWorker, schedul
 import { createRateRetentionQueue, startRateRetentionWorker, scheduleRateRetention, pruneAllRateNetworks, RATE_RETENTION_DAYS } from './jobs/lendingRateRetention'
 import { startOracleRetention } from './jobs/oracleRetention'
 import { createAuditRetentionQueue, startAuditRetentionWorker, scheduleAuditRetention, pruneAllAuditTables, AUDIT_TABLES } from './jobs/auditRetention'
+import { adminAuditRetentionJob } from './jobs/adminAuditRetention'
 import { POOL_SNAPSHOT_RETENTION_ENABLED, poolSnapshotRetentionJob } from './jobs/poolSnapshotRetention'
 import {
   createPricePointsRetentionQueue,
@@ -346,6 +347,15 @@ async function main() {
       setInterval(() => { void safeAuditPrune() }, 60 * 60 * 1000).unref()
     }
   }
+
+  // ── Admin audit log retention ───────────────────────────────────────────
+  // audit_logs records API key & admin credential lifecycle events and
+  // throttled failed admin auth attempts. Prune rows older than
+  // AUDIT_LOG_RETENTION_DAYS (default 90 days) on an hourly schedule via
+  // BullMQ with automatic in-process fallback when Redis is unavailable.
+  void startScheduledJob(adminAuditRetentionJob).catch(err => {
+    log.error({ err }, 'admin audit retention could not be scheduled')
+  })
 
   // ── Pool snapshot retention (opt-in) ──────────────────────────────────────
   // Off unless POOL_SNAPSHOT_RETENTION_ENABLED=true: the prune deletes rows,

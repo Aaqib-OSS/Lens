@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify'
 import { createHash, timingSafeEqual } from 'crypto'
 import fp from 'fastify-plugin'
 import { prisma } from '../db'
+import { logAuditEvent } from './audit'
 import { config } from '../config'
 import { api_key_auth_failures_total, admin_auth_failures_total, api_key_cache_lookups_total } from '../metrics'
 
@@ -467,6 +468,11 @@ export async function authenticateAdmin(req: FastifyRequest): Promise<AdminAuthO
   }
 
   if (legacy === 'not_configured') return { ok: false, reason: 'not_configured' }
+  if (token) {
+    // A rejected secret is worth a trail, bounded by the per-IP and global
+    // failed-auth throttle in logAuditEvent (which never throws).
+    await logAuditEvent('admin_auth_failed', { req, details: { reason: 'invalid_token' } })
+  }
   return { ok: false, reason: 'unauthorized' }
 }
 
@@ -678,7 +684,7 @@ async function adminAuthHookPlugin(app: FastifyInstance) {
     const outcome = await authenticateAdmin(req)
     if (!outcome.ok) return sendAdminAuthFailure(reply, outcome.reason)
 
-    // Handlers read this to attribute what they do (createdByAdminId).
+    // Handlers read this to attribute what they do (audit log, createdByAdminId).
     req.adminCredential = outcome.admin
   })
 }

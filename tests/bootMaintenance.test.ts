@@ -108,6 +108,9 @@ vi.mock('../src/jobs/auditRetention', () => ({
   pruneAllAuditTables: vi.fn(async () => ({})),
   AUDIT_TABLES: [],
 }))
+vi.mock('../src/jobs/scheduledJob', () => ({
+  startScheduledJob: vi.fn(async () => ({ path: 'redis_queue', stop: vi.fn(async () => {}) })),
+}))
 vi.mock('../src/jobs/lendingRateRetention', () => ({
   createRateRetentionQueue: () => ({ close: vi.fn(async () => {}) }),
   startRateRetentionWorker: () => ({ close: vi.fn(async () => {}) }),
